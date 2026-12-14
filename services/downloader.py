@@ -2685,6 +2685,63 @@ async def _finalize_remote_thumbnail(
         audio.thumbnail_path = None
 
 
+async def _fetch_youtube_oembed_metadata(url: str) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    """
+    Лёгкое получение (artist, title, thumbnail_url) через YouTube oEmbed API
+    через общий aiohttp-клиент (без cookies и yt-dlp), с очисткой '- Topic' / '- Тема'.
+    """
+    try:
+        parsed = urllib.parse.urlparse(url.strip())
+        canonical_url = url.strip()
+        vid = None
+        if "youtu.be" in parsed.netloc.lower():
+            vid = parsed.path.strip("/").split("/")[0] or None
+        elif "youtube.com" in parsed.netloc.lower():
+            qs = urllib.parse.parse_qs(parsed.query)
+            if qs.get("v"):
+                vid = qs["v"][0]
+            elif parsed.path.startswith("/shorts/"):
+                parts = [p for p in parsed.path.split("/") if p]
+                vid = parts[1] if len(parts) >= 2 else None
+        if vid:
+            canonical_url = f"https://www.youtube.com/watch?v={vid}"
+
+        oembed_url = f"https://www.youtube.com/oembed?url={urllib.parse.quote(canonical_url, safe='')}&format=json"
+        session = get_shared_session()
+        async with session.get(
+            oembed_url,
+            headers={"User-Agent": "Mozilla/5.0"},
+            timeout=aiohttp.ClientTimeout(total=4.0),
+        ) as resp:
+            if resp.status != 200:
+                return None, None, None
+            data = await resp.json(content_type=None)
+            raw_title = (data.get("title") or "").strip()
+            author = (data.get("author_name") or "").strip()
+            thumb = data.get("thumbnail_url")
+            author = re.sub(r'\s*-\s*(?:Topic|Тема)\b', '', author, flags=re.IGNORECASE).strip()
+
+            title = raw_title
+            artist = author
+            for sep in (" - ", " — ", " – "):
+                if sep in raw_title:
+                    parts = raw_title.split(sep, 1)
+                    if parts[0].strip() and parts[1].strip():
+                        artist = parts[0].strip()
+                        title = parts[1].strip()
+                        break
+
+            title = re.sub(
+                r'\s*[\(\[](?:Official\s*(?:Music\s*)?Video|Official\s*Audio|Lyric\s*Video|Video|HQ|HD|Visualizer)[^\)\]]*[\)\]]',
+                '',
+                title,
+                flags=re.IGNORECASE,
+            ).strip()
+            return (artist or None), (title or raw_title or None), thumb
+    except Exception:
+        return None, None, None
+
+
 async def _cancel_thumb_task(thumb_task: Optional[asyncio.Task]) -> None:
     if thumb_task and not thumb_task.done():
         thumb_task.cancel()
@@ -2819,15 +2876,55 @@ async def download_track(
                     safe_yt_err = str(yt_err).encode("ascii", errors="replace").decode("ascii")
                     print(f"{req_tag}[DOWNLOADER] Fallback YouTube Search '{yt_query}' не удался: {safe_yt_err}", flush=True)
         is_direct_yt = bool(("youtube.com" in query_or_url or "youtu.be" in query_or_url) and not query_or_url.startswith("ytsearch"))
+        is_yt_blocked_or_403 = is_bot_blocked or any(
+            marker in err_msg for marker in ["403", "forbidden"]
+        )
+        allow_direct_yt_sc_fallback = False
+
         if is_direct_yt:
-            print(f"{req_tag}[DOWNLOADER] Прямая ссылка YouTube завершилась ошибкой ({primary_error}). Fallback в SoundCloud запрещён.", flush=True)
-            await _cancel_thumb_task(thumb_task)
-            shutil.rmtree(output_dir, ignore_errors=True)
-            raise primary_error
+            if is_yt_blocked_or_403:
+                _placeholder_values = {"", "unknown artist", "unknown track", "youtube", "youtube music"}
+                need_oembed = (
+                    not (custom_artist or "").strip()
+                    or not (custom_title or "").strip()
+                    or (custom_artist or "").strip().lower() in _placeholder_values
+                    or (custom_title or "").strip().lower() in _placeholder_values
+                )
+                if need_oembed:
+                    oe_artist, oe_title, oe_thumb = await _fetch_youtube_oembed_metadata(query_or_url)
+                    if oe_artist and (not custom_artist or custom_artist.strip().lower() in _placeholder_values):
+                        custom_artist = oe_artist
+                    if oe_title and (not custom_title or custom_title.strip().lower() in _placeholder_values):
+                        custom_title = oe_title
+                    if oe_thumb and not thumbnail_url:
+                        thumbnail_url = oe_thumb
+                    fallback_queries = _build_fallback_queries(custom_artist, custom_title, query_or_url, requested_variant)
+
+                # Оставляем только осмысленные текстовые запросы (не голые URL/ID)
+                sc_candidates = [
+                    q for q in fallback_queries
+                    if q and not q.lower().startswith(("http://", "https://")) and "youtube.com" not in q.lower() and "youtu.be" not in q.lower()
+                ]
+                if sc_candidates and (custom_title or custom_artist):
+                    fallback_queries = sc_candidates
+                    allow_direct_yt_sc_fallback = True
+                    print(
+                        f"{req_tag}[DOWNLOADER] Прямая ссылка YouTube заблокирована (bot-check/403). "
+                        f"Переключаемся на SoundCloud fallback: '{fallback_queries[0]}'",
+                        flush=True,
+                    )
+
+            if not allow_direct_yt_sc_fallback:
+                print(f"{req_tag}[DOWNLOADER] Прямая ссылка YouTube завершилась ошибкой ({primary_error}). Fallback в SoundCloud запрещён.", flush=True)
+                await _cancel_thumb_task(thumb_task)
+                shutil.rmtree(output_dir, ignore_errors=True)
+                raise primary_error
 
         # 2. Fallback в SoundCloud (выбирает полный трек среди лучших вариантов запроса)
-        # Применяется для сторонних каталогов (Spotify, Apple Music и др.) либо если исходный запрос не был прямым YouTube
-        can_try_sc = not is_direct_yt and (is_apple_music or bool(custom_artist and custom_title) or not query_or_url.startswith(("ytsearch", "scsearch")))
+        # Применяется для сторонних каталогов (Spotify, Apple Music и др.) либо для прямых ссылок YouTube при bot-check/403
+        can_try_sc = allow_direct_yt_sc_fallback or (
+            not is_direct_yt and (is_apple_music or bool(custom_artist and custom_title) or not query_or_url.startswith(("ytsearch", "scsearch")))
+        )
         if can_try_sc:
             for fb_q in fallback_queries[:2]:
                 try:

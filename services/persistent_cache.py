@@ -382,8 +382,10 @@ class D1Client:
         timeout: float = 10.0
     ) -> bool:
         """
-        Выполняет пачку параметризованных запросов в одной транзакции/batch.
-        statements: [{"sql": "...", "params": [...]}, ...]
+        Выполняет пачку SQL-запросов через Cloudflare D1 REST API.
+        Cloudflare D1 /query принимает строго JSON-объект {"sql": "...", "params": [...]}, а не JSON-массив.
+        - Если все запросы без параметров (DDL/миграции), объединяет их в один JSON-объект {"sql": "...; ...;"}.
+        - Если есть параметризованные запросы, выполняет их последовательно как отдельные JSON-объекты.
         """
         if not self.is_configured:
             return False
@@ -397,10 +399,11 @@ class D1Client:
         }
 
         session = get_shared_session()
-        try:
+
+        async def _post_single(payload: Dict[str, Any]) -> bool:
             async with session.post(
                 self.endpoint_url,
-                json=statements,
+                json=payload,
                 headers=headers,
                 timeout=timeout
             ) as resp:
@@ -409,7 +412,35 @@ class D1Client:
                     logger.warning("Cloudflare D1 batch error HTTP %d: %s", resp.status, err_text[:200])
                     return False
                 data = await resp.json()
-                return bool(data.get("success"))
+                if not data.get("success"):
+                    logger.warning("Cloudflare D1 batch logical error: %s", data.get("errors", []))
+                    return False
+                return True
+
+        try:
+            all_unparameterized = all(not (stmt.get("params") or []) for stmt in statements)
+            if all_unparameterized:
+                sql_parts = [
+                    stmt["sql"].strip().rstrip(";") + ";"
+                    for stmt in statements
+                    if (stmt.get("sql") or "").strip()
+                ]
+                if not sql_parts:
+                    return True
+                return await _post_single({"sql": "\n".join(sql_parts)})
+
+            for stmt in statements:
+                sql_text = (stmt.get("sql") or "").strip()
+                if not sql_text:
+                    continue
+                payload: Dict[str, Any] = {"sql": sql_text}
+                params = stmt.get("params")
+                if params:
+                    payload["params"] = list(params)
+                ok = await _post_single(payload)
+                if not ok:
+                    return False
+            return True
         except Exception as ex:
             logger.warning("Cloudflare D1 batch failure: %s", ex)
             return False

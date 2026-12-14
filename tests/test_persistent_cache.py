@@ -948,3 +948,68 @@ async def test_last_used_at_update_is_throttled():
         # Прошло >= 1 часа: обновление запущено
         mock_update_stale.assert_called_once()
         assert mock_update_stale.call_args[0][0] == "youtube:staleVid"
+
+
+@pytest.mark.asyncio
+async def test_d1_execute_batch_always_sends_json_object_never_array():
+    """
+    Cloudflare D1 /query REST API expects a JSON object (dict), never a JSON array (list).
+    Verifies both DDL schema bootstrap (combined single dict) and parameterized statements (per-statement dict).
+    """
+    from services.persistent_cache import D1Client, init_d1_schema_async
+
+    posted_payloads = []
+
+    class _FakeResp:
+        status = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def json(self):
+            return {"success": True, "result": [{"results": []}]}
+
+        async def text(self):
+            return '{"success": true}'
+
+    fake_session = MagicMock()
+
+    def _fake_post(url, json=None, headers=None, timeout=None):
+        posted_payloads.append(json)
+        return _FakeResp()
+
+    fake_session.post = MagicMock(side_effect=_fake_post)
+
+    client = D1Client(account_id="acc123", database_id="db456", api_token="tok789")
+
+    with patch("services.persistent_cache.get_shared_session", return_value=fake_session):
+        # 1. DDL schema bootstrap (unparameterized) -> single dict payload with all tables & indexes
+        ok_ddl = await init_d1_schema_async(client=client)
+        assert ok_ddl is True
+        assert len(posted_payloads) == 1
+        ddl_body = posted_payloads[0]
+        assert isinstance(ddl_body, dict)
+        assert not isinstance(ddl_body, list)
+        assert "CREATE TABLE IF NOT EXISTS track_cache" in ddl_body["sql"]
+        assert "CREATE TABLE IF NOT EXISTS search_cache" in ddl_body["sql"]
+        assert "CREATE TABLE IF NOT EXISTS app_meta" in ddl_body["sql"]
+        assert "CREATE TABLE IF NOT EXISTS bot_users" in ddl_body["sql"]
+        assert "CREATE INDEX IF NOT EXISTS idx_track_cache_source" in ddl_body["sql"]
+
+        # 2. Parameterized batch -> each HTTP POST body is strictly a dict {"sql": ..., "params": [...]}
+        posted_payloads.clear()
+        ok_param = await client.execute_batch([
+            {"sql": "INSERT INTO app_meta (key, value) VALUES (?, ?)", "params": ["k1", "v1"]},
+            {"sql": "INSERT INTO app_meta (key, value) VALUES (?, ?)", "params": ["k2", "v2"]},
+        ])
+        assert ok_param is True
+        assert len(posted_payloads) == 2
+        for body in posted_payloads:
+            assert isinstance(body, dict)
+            assert not isinstance(body, list)
+            assert "sql" in body and "params" in body
+        assert posted_payloads[0]["params"] == ["k1", "v1"]
+        assert posted_payloads[1]["params"] == ["k2", "v2"]

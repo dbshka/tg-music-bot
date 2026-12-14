@@ -602,8 +602,9 @@ def test_proxy_url_credentials_not_logged():
 @pytest.mark.asyncio
 async def test_direct_youtube_failure_no_soundcloud_fallback(tmp_path):
     """
-    For direct YouTube links, if download fails with bot-check ('Sign in to confirm you’re not a bot'),
+    For direct YouTube links, if download fails with non-block errors (e.g. private/unavailable video),
     the system must NOT fall back to SoundCloud.
+    (Bot-check / 403 explicitly uses oEmbed -> SoundCloud fallback.)
     """
     from unittest.mock import patch
     from services.downloader import download_track
@@ -612,14 +613,14 @@ async def test_direct_youtube_failure_no_soundcloud_fallback(tmp_path):
 
     def fake_sync_download(query_or_url, *args, **kwargs):
         if "youtube" in query_or_url:
-            raise RuntimeError("Sign in to confirm you’re not a bot")
+            raise RuntimeError("This video is private")
         if "soundcloud" in query_or_url or query_or_url.startswith("scsearch"):
             sc_fallback_called.append(query_or_url)
             raise RuntimeError("Should not be called")
         raise RuntimeError("Unexpected query")
 
     with patch("services.downloader._sync_download", side_effect=fake_sync_download):
-        with pytest.raises(RuntimeError, match="Sign in to confirm you’re not a bot"):
+        with pytest.raises(RuntimeError, match="This video is private"):
             await download_track(
                 query_or_url="https://www.youtube.com/watch?v=XwxLwG2_Sxk",
                 custom_title="Blinding Lights",
@@ -627,7 +628,7 @@ async def test_direct_youtube_failure_no_soundcloud_fallback(tmp_path):
                 expected_duration=200
             )
 
-    assert len(sc_fallback_called) == 0, "SoundCloud fallback was invoked for direct YouTube URL!"
+    assert len(sc_fallback_called) == 0, "SoundCloud fallback was invoked for non-blocked direct YouTube URL!"
 
 
 def test_youtube_search_and_download_without_proxy_still_works(tmp_path):

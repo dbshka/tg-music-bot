@@ -905,3 +905,62 @@ def test_youtube_403_retry_switches_to_alternative_player_clients(tmp_path):
         "android_vr", "tv_embedded", "web_embedded"
     ]
     assert audio.file_path.exists()
+
+
+@pytest.mark.asyncio
+async def test_direct_youtube_music_bot_check_triggers_oembed_to_soundcloud_fallback(tmp_path):
+    """Direct music.youtube.com link hitting bot-check resolves title/artist via oEmbed and falls back to SoundCloud."""
+    from services import downloader as dl_mod
+
+    sync_calls = []
+    sc_out_file = tmp_path / "sc_fallback.m4a"
+    sc_out_file.write_bytes(b"\x00" * 2048)
+
+    def fake_sync_download(query_or_url, output_dir, custom_title=None, custom_artist=None, *args, **kwargs):
+        sync_calls.append((query_or_url, custom_artist, custom_title))
+        if query_or_url.startswith("scsearch"):
+            return DownloadedAudio(
+                file_path=sc_out_file,
+                title=custom_title or "Test Song",
+                artist=custom_artist or "Test Artist",
+                duration=190,
+                thumbnail_path=None,
+                filesize=2048,
+                folder_path=tmp_path,
+            )
+        raise Exception("ERROR: [youtube] DtVR2M5-A-c: Sign in to confirm you’re not a bot.")
+
+    class _FakeOEmbedResp:
+        status = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def json(self, content_type=None):
+            return {
+                "title": "Test Song (Official Audio)",
+                "author_name": "Test Artist - Topic",
+                "thumbnail_url": "https://i.ytimg.com/vi/DtVR2M5-A-c/hqdefault.jpg",
+            }
+
+    fake_http = MagicMock()
+    fake_http.get = MagicMock(return_value=_FakeOEmbedResp())
+
+    with patch.object(dl_mod, "_sync_download", side_effect=fake_sync_download), \
+         patch.object(dl_mod, "get_shared_session", return_value=fake_http), \
+         patch.object(dl_mod, "_finalize_remote_thumbnail", new_callable=AsyncMock):
+        audio = await dl_mod.download_track(
+            query_or_url="https://music.youtube.com/watch?v=DtVR2M5-A-c&si=test",
+            request_id="yt_sc_fb",
+        )
+
+    assert len(sync_calls) == 2
+    assert sync_calls[0][0].startswith("https://music.youtube.com/watch?v=DtVR2M5-A-c")
+    assert sync_calls[1][0].startswith("scsearch5:")
+    assert sync_calls[1][1] == "Test Artist"
+    assert sync_calls[1][2] == "Test Song"
+    assert audio.title == "Test Song"
+    assert audio.artist == "Test Artist"
