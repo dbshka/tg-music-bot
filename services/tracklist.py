@@ -55,6 +55,8 @@ class TrackEntry:
     title: str
     duration: int = 0
     source_url_or_query: str = ""
+    album: Optional[str] = None
+    cover_url: Optional[str] = None
 
     @property
     def formatted_duration(self) -> str:
@@ -164,13 +166,13 @@ def render_tracklist_page(
     sid = session.session_id
     rows: List[List[InlineKeyboardButton]] = []
 
-    # Ряды 1 и 2: кнопки цифр [1]..[5], [6]..[10] (только для существующих на странице)
+    # Ряды 1 и 2: кнопки со сквозными номерами (1..10, 11..20, 21..30...)
     row1: List[InlineKeyboardButton] = []
     row2: List[InlineKeyboardButton] = []
     for offset in range(len(page_tracks)):
         global_idx = start_idx + offset
         btn = InlineKeyboardButton(
-            text=str(offset + 1),
+            text=str(start_idx + offset + 1),
             callback_data=f"tl:p:{sid}:{global_idx}",
         )
         if offset < 5:
@@ -581,6 +583,19 @@ async def _extract_spotify_collection(url: str, kind: str, session: aiohttp.Clie
         return "", []
 
     coll_title = (entity.get("name") or entity.get("title") or "Spotify").strip()
+    album_name: Optional[str] = coll_title if kind == "album" else None
+    album_cover: Optional[str] = None
+    if kind == "album":
+        sources = (entity.get("coverArt") or {}).get("sources") or []
+        if sources and isinstance(sources, list):
+            best = max(sources, key=lambda s: int(s.get("width") or 0) if isinstance(s, dict) else 0)
+            if isinstance(best, dict) and best.get("url"):
+                album_cover = str(best["url"]).strip()
+        if not album_cover:
+            images = (entity.get("visualIdentity") or {}).get("image") or []
+            if images and isinstance(images, list) and isinstance(images[0], dict) and images[0].get("url"):
+                album_cover = str(images[0]["url"]).strip()
+
     track_list = entity.get("trackList") or []
     tracks: List[TrackEntry] = []
     for item in track_list[:_MAX_COLLECTION_TRACKS]:
@@ -599,6 +614,8 @@ async def _extract_spotify_collection(url: str, kind: str, session: aiohttp.Clie
                 title=t_title,
                 duration=dur,
                 source_url_or_query=source_target,
+                album=album_name,
+                cover_url=album_cover,
             ))
     return coll_title, tracks
 
@@ -616,22 +633,36 @@ async def _extract_apple_collection(url: str, kind: str, session: aiohttp.Client
                     data = await resp.json(content_type=None)
                     results = data.get("results") or []
                     coll_title = "Apple Music"
+                    album_cover: Optional[str] = None
                     tracks: List[TrackEntry] = []
                     for item in results:
                         if item.get("wrapperType") == "collection":
                             coll_title = (item.get("collectionName") or coll_title).strip()
+                            art100 = (item.get("artworkUrl100") or "").strip()
+                            if art100:
+                                album_cover = art100.replace("100x100bb", "600x600bb")
                         elif item.get("wrapperType") == "track":
                             t_title = (item.get("trackName") or "").strip()
                             t_artist = (item.get("artistName") or "").strip()
                             dur = int((item.get("trackTimeMillis") or 0) / 1000)
+                            if not album_cover:
+                                art100 = (item.get("artworkUrl100") or "").strip()
+                                if art100:
+                                    album_cover = art100.replace("100x100bb", "600x600bb")
                             if t_title:
                                 tracks.append(TrackEntry(
                                     artist=t_artist,
                                     title=t_title,
                                     duration=dur,
                                     source_url_or_query=f"{t_artist} - {t_title}",
+                                    album=coll_title,
+                                    cover_url=album_cover,
                                 ))
                     if tracks:
+                        # Проставляем итоговые album / cover_url на случай, если collection шёл после track
+                        for tr in tracks:
+                            tr.album = coll_title
+                            tr.cover_url = album_cover
                         return coll_title, tracks[:_MAX_COLLECTION_TRACKS]
 
     # HTML JSON-LD / schema.org fallback для Apple Music плейлистов и альбомов
@@ -679,6 +710,9 @@ async def _extract_yandex_collection(url: str, kind: str) -> Tuple[str, List[Tra
     raw_tracks: List[Dict[str, Any]] = []
     coll_title = "Яндекс Музыка"
 
+    album_name: Optional[str] = None
+    album_cover: Optional[str] = None
+
     if kind == "album":
         m = _YANDEX_ALBUM_RE.search(path)
         if not m:
@@ -686,6 +720,13 @@ async def _extract_yandex_collection(url: str, kind: str) -> Tuple[str, List[Tra
         data = await _yandex_api_get_json(f"https://api.music.yandex.net/albums/{m.group(1)}/with-tracks", timeout_sec=5.0)
         res = (data or {}).get("result") or {}
         coll_title = (res.get("title") or coll_title).strip()
+        album_name = coll_title
+        cover_uri = (res.get("coverUri") or res.get("ogImage") or "").strip()
+        if cover_uri:
+            if cover_uri.startswith(("http://", "https://")):
+                album_cover = cover_uri.replace("%%", "600x600")
+            else:
+                album_cover = f"https://{cover_uri.replace('%%', '600x600')}"
         for volume in res.get("volumes") or []:
             if isinstance(volume, list):
                 raw_tracks.extend(volume)
@@ -719,6 +760,8 @@ async def _extract_yandex_collection(url: str, kind: str) -> Tuple[str, List[Tra
             title=t_title,
             duration=dur,
             source_url_or_query=f"{t_artist} - {t_title}" if t_artist else t_title,
+            album=album_name,
+            cover_url=album_cover,
         ))
     return coll_title, tracks
 

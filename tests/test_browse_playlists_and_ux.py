@@ -206,9 +206,16 @@ def test_tracklist_pagination_and_callback_data_size():
 
     text_p1, kb_p1 = tracklist_svc.render_tracklist_page(sess_artist, page=1)
     assert "11–20 из 25" in text_p1
+    p1_nums = [b.text for row in kb_p1.inline_keyboard[:2] for b in row]
+    assert p1_nums == [str(i) for i in range(11, 21)]
+
+    text_p2, kb_p2 = tracklist_svc.render_tracklist_page(sess_artist, page=2)
+    assert "21–25 из 25" in text_p2
+    p2_nums = [b.text for row in kb_p2.inline_keyboard[:1] for b in row]
+    assert p2_nums == ["21", "22", "23", "24", "25"]
 
     # Verify ALL callback_data strictly <= 64 bytes
-    for kb in (kb_p0, kb_p1):
+    for kb in (kb_p0, kb_p1, kb_p2):
         for row in kb.inline_keyboard:
             for btn in row:
                 assert len(btn.callback_data.encode("utf-8")) <= 64
@@ -352,13 +359,20 @@ async def test_batch_download_fairness_cancellation_and_cleanup(tmp_path):
         msg.answer_audio = AsyncMock(
             return_value=SimpleNamespace(audio=SimpleNamespace(file_id="CQACAgIAAxkBAAIBatchTrackFileId123456"))
         )
+        msg.answer_media_group = AsyncMock(
+            side_effect=lambda media: [
+                SimpleNamespace(audio=SimpleNamespace(file_id=f"CQACAgIAAxkBAAIGrpFileId{idx:05d}ABC"))
+                for idx in range(len(media))
+            ]
+        )
 
         tracks = [
             tracklist_svc.TrackEntry("Artist", f"Track {i}", 180, f"Artist - Track {i}")
             for i in range(1, 4)
         ]
 
-        with patch.object(browse_handler, "download_track", side_effect=fake_download_track):
+        with patch.object(browse_handler, "get_effective_storage_channel_id", return_value=None), \
+             patch.object(browse_handler, "download_track", side_effect=fake_download_track):
             batch_task = asyncio.create_task(
                 browse_handler._run_batch_download("b1", 777, msg, "Test Album", tracks)
             )
@@ -375,6 +389,8 @@ async def test_batch_download_fairness_cancellation_and_cleanup(tmp_path):
         assert download_order[0] == "batch:Track 1"
         assert download_order[1] == "HIGH_USER"
         assert len(cleaned_dirs) == 3
+        msg.answer_media_group.assert_awaited_once()
+        assert len(msg.answer_media_group.call_args.kwargs["media"]) == 3
         assert browse_handler.DOWNLOAD_SCHEDULER._value == 1
     finally:
         browse_handler.BATCH_INTER_TRACK_DELAY = orig_delay
@@ -534,3 +550,233 @@ async def test_yandex_api_uses_aiohttp_socks_proxy_connector_for_socks5():
     mock_from_url.assert_called_once_with("socks5://127.0.0.1:10809")
     assert captured["connector"] is fake_connector
     assert "proxy" not in captured["kwargs"]
+
+
+# ============================================================================
+# 8. ALBUM UNIFIED COVER & TAG + MEDIA GROUP CHUNKING (10 + 1) & STOP FLUSH
+# ============================================================================
+
+@pytest.mark.asyncio
+async def test_album_extracts_unified_cover_and_album_tag_while_playlist_does_not():
+    import json
+
+    # Spotify album vs playlist
+    spotify_payload = {
+        "props": {"pageProps": {"state": {"data": {"entity": {
+            "name": "OK Computer",
+            "coverArt": {"sources": [
+                {"url": "https://i.scdn.co/image/small", "width": 300},
+                {"url": "https://i.scdn.co/image/large", "width": 640},
+            ]},
+            "trackList": [
+                {"title": "Airbag", "subtitle": "Radiohead", "duration": 284000, "uri": "spotify:track:1"},
+            ],
+        }}}}}
+    }
+    html_body = f'<script id="__NEXT_DATA__" type="application/json">{json.dumps(spotify_payload)}</script>'
+
+    class FakeResp:
+        status = 200
+        def __init__(self, text_val=None, json_val=None):
+            self._t = text_val
+            self._j = json_val
+        async def text(self):
+            return self._t
+        async def json(self, content_type=None):
+            return self._j
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *args):
+            return False
+
+    class FakeSess:
+        def __init__(self, resp):
+            self._r = resp
+        def get(self, url, **kwargs):
+            return self._r
+
+    _, sp_album_tracks = await tracklist_svc._extract_spotify_collection(
+        "https://open.spotify.com/album/abc123", "album", FakeSess(FakeResp(text_val=html_body))
+    )
+    assert sp_album_tracks[0].album == "OK Computer"
+    assert sp_album_tracks[0].cover_url == "https://i.scdn.co/image/large"
+
+    _, sp_pl_tracks = await tracklist_svc._extract_spotify_collection(
+        "https://open.spotify.com/playlist/xyz999", "playlist", FakeSess(FakeResp(text_val=html_body))
+    )
+    assert sp_pl_tracks[0].album is None
+    assert sp_pl_tracks[0].cover_url is None
+
+    # Apple Music album artwork 100x100bb -> 600x600bb
+    apple_json = {
+        "results": [
+            {"wrapperType": "collection", "collectionName": "Midnights", "artworkUrl100": "https://is1.mzstatic.com/image/100x100bb.jpg"},
+            {"wrapperType": "track", "trackName": "Lavender Haze", "artistName": "Taylor Swift", "trackTimeMillis": 202000},
+        ]
+    }
+    _, ap_tracks = await tracklist_svc._extract_apple_collection(
+        "https://music.apple.com/us/album/midnights/1649434004", "album", FakeSess(FakeResp(json_val=apple_json))
+    )
+    assert ap_tracks[0].album == "Midnights"
+    assert ap_tracks[0].cover_url == "https://is1.mzstatic.com/image/600x600bb.jpg"
+
+    # Yandex album coverUri %% -> 600x600
+    yandex_json = {
+        "result": {
+            "title": "Группа крови",
+            "coverUri": "avatars.yandex.net/get-music-content/123/abc/%%",
+            "volumes": [[{"title": "Группа крови", "artists": [{"name": "Кино"}], "durationMs": 285000}]],
+        }
+    }
+    with patch.object(tracklist_svc, "_yandex_api_get_json", new=AsyncMock(return_value=yandex_json)):
+        _, ym_tracks = await tracklist_svc._extract_yandex_collection("https://music.yandex.ru/album/12345", "album")
+    assert ym_tracks[0].album == "Группа крови"
+    assert ym_tracks[0].cover_url == "https://avatars.yandex.net/get-music-content/123/abc/600x600"
+
+
+@pytest.mark.asyncio
+async def test_batch_media_group_11_tracks_splits_10_plus_1_and_passes_album_cover(tmp_path):
+    """11 tracks -> 1 media group of 10 + 1 single answer_audio; passes album cover & tag; cleans up all files."""
+    orig_db = db.DB_PATH
+    orig_delay = browse_handler.BATCH_INTER_TRACK_DELAY
+    try:
+        db.DB_PATH = tmp_path / "grp11.db"
+        db._L1_CACHE._cache.clear()
+        db.init_db()
+        browse_handler.BATCH_INTER_TRACK_DELAY = 0.0
+
+        seen_dl_kwargs = []
+        cleaned = []
+
+        async def fake_dl(query_or_url, **kwargs):
+            seen_dl_kwargs.append(kwargs)
+            idx = len(seen_dl_kwargs)
+            fdir = tmp_path / f"g_{idx}"
+            fdir.mkdir(exist_ok=True)
+            fpath = fdir / "audio.m4a"
+            fpath.write_bytes(b"data")
+            da = DownloadedAudio(
+                file_path=fpath,
+                title=kwargs.get("custom_title") or f"T{idx}",
+                artist=kwargs.get("custom_artist") or "Artist",
+                duration=180,
+                thumbnail_path=None,
+                filesize=4,
+                folder_path=fdir,
+            )
+            da.cleanup = lambda d=fdir: cleaned.append(d.name)
+            return da
+
+        status_msg = MagicMock()
+        status_msg.edit_text = AsyncMock()
+        msg = MagicMock()
+        msg.bot = MagicMock()
+        msg.bot.send_audio = AsyncMock(
+            side_effect=lambda **kw: SimpleNamespace(audio=SimpleNamespace(file_id=f"CQACAgIAAxkBAAISt{kw['title']}1234567890"))
+        )
+        msg.answer = AsyncMock(return_value=status_msg)
+        msg.answer_media_group = AsyncMock(
+            side_effect=lambda media: [SimpleNamespace(audio=SimpleNamespace(file_id=m.media)) for m in media]
+        )
+        msg.answer_audio = AsyncMock(
+            return_value=SimpleNamespace(audio=SimpleNamespace(file_id="CQACAgIAAxkBAAISingleLast1234567890"))
+        )
+
+        tracks = [
+            tracklist_svc.TrackEntry(
+                "Radiohead", f"Track{i}", 180, f"Radiohead - Track{i}",
+                album="OK Computer", cover_url="https://i.scdn.co/image/large"
+            )
+            for i in range(1, 12)
+        ]
+
+        with patch.object(browse_handler, "get_effective_storage_channel_id", return_value=-100123456), \
+             patch.object(browse_handler, "download_track", side_effect=fake_dl):
+            await browse_handler._run_batch_download("b11", 555, msg, "OK Computer", tracks)
+
+        # 10 sent via answer_media_group + 1 remainder via answer_audio
+        assert msg.answer_media_group.await_count == 1
+        assert len(msg.answer_media_group.call_args.kwargs["media"]) == 10
+        assert msg.answer_audio.await_count == 1
+        # Storage channel received all 11 uploads and cleaned up immediately
+        assert msg.bot.send_audio.await_count == 11
+        assert len(cleaned) == 11
+        # Album tag & cover passed to every download
+        assert all(kw["custom_album"] == "OK Computer" for kw in seen_dl_kwargs)
+        assert all(kw["thumbnail_url"] == "https://i.scdn.co/image/large" for kw in seen_dl_kwargs)
+    finally:
+        browse_handler.BATCH_INTER_TRACK_DELAY = orig_delay
+        db.close_db_connections()
+        db.DB_PATH = orig_db
+
+
+@pytest.mark.asyncio
+async def test_batch_stop_flushes_ready_partial_group_and_cleans_up(tmp_path):
+    """Stopping mid-batch sends already downloaded tracks (2 -> media group) and cleans all temp files."""
+    orig_db = db.DB_PATH
+    orig_delay = browse_handler.BATCH_INTER_TRACK_DELAY
+    try:
+        db.DB_PATH = tmp_path / "grp_stop.db"
+        db._L1_CACHE._cache.clear()
+        db.init_db()
+        browse_handler.BATCH_INTER_TRACK_DELAY = 0.15
+
+        cleaned = []
+        second_done = asyncio.Event()
+        count = 0
+
+        async def fake_dl(query_or_url, **kwargs):
+            nonlocal count
+            count += 1
+            fdir = tmp_path / f"st_{count}"
+            fdir.mkdir(exist_ok=True)
+            fpath = fdir / "audio.m4a"
+            fpath.write_bytes(b"data")
+            da = DownloadedAudio(
+                file_path=fpath,
+                title=kwargs.get("custom_title") or f"T{count}",
+                artist="Artist",
+                duration=180,
+                thumbnail_path=None,
+                filesize=4,
+                folder_path=fdir,
+            )
+            da.cleanup = lambda d=fdir: cleaned.append(d.name)
+            if count == 2:
+                second_done.set()
+            return da
+
+        status_msg = MagicMock()
+        status_msg.edit_text = AsyncMock()
+        msg = MagicMock()
+        msg.bot = MagicMock()
+        msg.answer = AsyncMock(return_value=status_msg)
+        msg.answer_media_group = AsyncMock(
+            side_effect=lambda media: [
+                SimpleNamespace(audio=SimpleNamespace(file_id=f"CQACAgIAAxkBAAIPartial{i}1234567890"))
+                for i in range(len(media))
+            ]
+        )
+        msg.answer_audio = AsyncMock()
+
+        tracks = [tracklist_svc.TrackEntry("StopArtist", f"StopTrack {i}", 180) for i in range(1, 6)]
+
+        with patch.object(browse_handler, "get_effective_storage_channel_id", return_value=None), \
+             patch.object(browse_handler, "download_track", side_effect=fake_dl):
+            task = asyncio.create_task(browse_handler._run_batch_download("bstop", 888, msg, "Album", tracks))
+            await asyncio.wait_for(second_done.wait(), timeout=2.0)
+            await asyncio.sleep(0.01)
+            task.cancel()
+            await task
+
+        # Ready 2 tracks were flushed as a media group and cleaned up
+        msg.answer_media_group.assert_awaited_once()
+        assert len(msg.answer_media_group.call_args.kwargs["media"]) == 2
+        assert len(cleaned) == 2
+        final_text = status_msg.edit_text.call_args.args[0]
+        assert "остановлена" in final_text
+        assert "2/5" in final_text
+    finally:
+        browse_handler.BATCH_INTER_TRACK_DELAY = orig_delay
+        db.close_db_connections()
+        db.DB_PATH = orig_db

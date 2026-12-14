@@ -20,7 +20,7 @@ MAX_FILE_SIZE_BYTES = 50 * 1024 * 1024
 
 # Битрейт аудио по умолчанию (кбит/с)
 DEFAULT_AUDIO_BITRATE = os.getenv("AUDIO_BITRATE", "192")
-BOT_VERSION = "3.1.0"
+BOT_VERSION = "3.1.1"
 AUTO_ANNOUNCE_UPDATE = os.getenv("AUTO_ANNOUNCE_UPDATE", "1").strip().lower() not in ("0", "false", "no", "off")
 
 # Настройки прокси или зеркала Telegram Bot API (актуально при блокировках провайдером)

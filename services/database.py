@@ -88,17 +88,44 @@ _db_generation = 0
 _inline_write_counter = 0
 
 
+class _ManagedConnection(sqlite3.Connection):
+    """sqlite3.Connection с per-connection lock для безопасного close() из главного потока."""
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._op_lock = threading.RLock()
+
+    def __enter__(self):
+        self._op_lock.acquire()
+        try:
+            return super().__enter__()
+        except Exception:
+            self._op_lock.release()
+            raise
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        try:
+            return super().__exit__(exc_type, exc_val, exc_tb)
+        finally:
+            self._op_lock.release()
+
+
 def close_db_connections():
     """Закрывает все открытые соединения SQLite во всех потоках (при остановке или смене БД)."""
     global _db_generation
     with _db_conns_lock:
         _db_generation += 1
-        for conn in _db_open_conns:
-            try:
-                conn.close()
-            except Exception:
-                pass
+        conns = list(_db_open_conns)
         _db_open_conns.clear()
+    for conn in conns:
+        try:
+            lock = getattr(conn, "_op_lock", None)
+            if lock is not None:
+                with lock:
+                    conn.close()
+            else:
+                conn.close()
+        except Exception:
+            pass
     _db_local.conn = None
     _db_local.db_path = None
     _db_local.gen = -1
@@ -124,11 +151,16 @@ def get_db_connection() -> sqlite3.Connection:
 
     if conn is not None:
         try:
-            conn.close()
+            lock = getattr(conn, "_op_lock", None)
+            if lock is not None:
+                with lock:
+                    conn.close()
+            else:
+                conn.close()
         except Exception:
             pass
 
-    conn = sqlite3.connect(target_path, timeout=5.0, check_same_thread=False)
+    conn = sqlite3.connect(target_path, timeout=5.0, check_same_thread=False, factory=_ManagedConnection)
     conn.execute("PRAGMA journal_mode = WAL")
     conn.execute("PRAGMA synchronous = NORMAL")
     conn.execute("PRAGMA busy_timeout = 5000")

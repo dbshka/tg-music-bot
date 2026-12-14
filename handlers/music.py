@@ -583,6 +583,8 @@ async def _execute_download_and_send(
     custom_title: Optional[str] = None,
     variant: str = "original",
     requester_user_id: Optional[int] = None,
+    custom_album: Optional[str] = None,
+    custom_thumbnail_url: Optional[str] = None,
 ):
     req_id = uuid.uuid4().hex[:6]
     t_req_start = time.perf_counter()
@@ -839,13 +841,13 @@ async def _execute_download_and_send(
                         query_or_url=track_info.target,
                         custom_title=track_info.title,
                         custom_artist=track_info.artist,
-                        thumbnail_url=track_info.thumbnail_url,
+                        thumbnail_url=custom_thumbnail_url or track_info.thumbnail_url,
                         expected_duration=track_info.duration,
                         request_id=req_id,
                         is_apple_music=is_apple_music,
                         is_text_input=is_text_input,
                         requested_variant=variant,
-                        custom_album=getattr(track_info, "album", None),
+                        custom_album=custom_album or getattr(track_info, "album", None),
                         progress_callback=progress_updater.on_progress
                     )
         except Exception as dl_err:
@@ -881,13 +883,13 @@ async def _execute_download_and_send(
                             query_or_url=f"ytsearch5:{fallback_query}",
                             custom_title=track_info.title,
                             custom_artist=track_info.artist,
-                            thumbnail_url=track_info.thumbnail_url,
+                            thumbnail_url=custom_thumbnail_url or track_info.thumbnail_url,
                             expected_duration=track_info.duration,
                             request_id=f"{req_id}_fb",
                             is_apple_music=is_apple_music,
                             is_text_input=is_text_input,
                             requested_variant=variant,
-                            custom_album=getattr(track_info, "album", None),
+                            custom_album=custom_album or getattr(track_info, "album", None),
                             progress_callback=progress_updater.on_progress
                         )
             else:
