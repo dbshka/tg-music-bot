@@ -494,6 +494,17 @@ def _start_singbox_instance(
         # 2. Проверка реального outbound-соединения в интернет через VLESS
         outbound_ok, ext_info = verify_outbound_connectivity(socks_host, socks_port, timeout=5.0)
         if outbound_ok:
+            # Дренаж stderr в фоновом daemon-потоке предотвращает зависание sing-box при заполнении 64KB PIPE
+            import io
+            import threading
+            if proc.stderr is not None and isinstance(proc.stderr, io.IOBase):
+                def _drain_stderr(pipe):
+                    try:
+                        for _ in pipe:
+                            pass
+                    except Exception:
+                        pass
+                threading.Thread(target=_drain_stderr, args=(proc.stderr,), daemon=True, name=f"singbox-stderr-{name}").start()
             _safe_log_print(f"[VLESS-{name}] ✅ VLESS outbound connection established! Внешний выходной IP: {ext_info} (сервер: {server_info})")
             return proc
         else:
@@ -539,6 +550,12 @@ def start_foreign_vless_proxy(
     if not raw_link:
         return None
 
+    # Предотвращаем утечку процессов при повторном запуске
+    if _foreign_process is not None and _foreign_process.poll() is None:
+        _stop_process_internal(_foreign_process, "singbox.json")
+        _foreign_process = None
+        _active_process = None
+
     proc = _start_singbox_instance(
         name="Foreign",
         raw_link=raw_link,
@@ -572,6 +589,11 @@ def start_russian_vless_proxy(
     raw_link = vless_input or getattr(config, "VLESS_RU_URL", None) or os.getenv("VLESS_RU_URL") or os.getenv("RUSSIAN_VLESS_URL")
     if not raw_link:
         return None
+
+    # Предотвращаем утечку процессов при повторном запуске
+    if _russian_process is not None and _russian_process.poll() is None:
+        _stop_process_internal(_russian_process, "singbox_russian.json")
+        _russian_process = None
 
     proc = _start_singbox_instance(
         name="Russian",

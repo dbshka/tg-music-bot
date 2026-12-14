@@ -272,7 +272,7 @@ def _restore_studio_speed_and_pitch_if_needed(
             ] + codec_args + ["-threads", "1", str(temp_out)]
             job_tag = req_tag.strip("[] ").replace("MUSIC", "").replace("request_id=", "").strip()
             log_memory_stage("before FFmpeg", req_id=job_tag, source="audio_modifier", file_path=audio_path)
-            res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=45)
             log_memory_stage("after FFmpeg", req_id=job_tag, source="audio_modifier", file_path=temp_out)
             if res.returncode == 0 and temp_out.exists() and temp_out.stat().st_size > 1000:
                 shutil.move(temp_out, audio_path)
@@ -343,7 +343,7 @@ def trim_letterbox_black_bars(im: Image.Image, threshold: int = 15) -> Image.Ima
     return im
 
 
-def make_square_cover(img: Image.Image, max_side: Optional[int] = 320) -> Image.Image:
+def make_square_cover(img: Image.Image, max_side: Optional[int] = 320, already_trimmed: bool = False) -> Image.Image:
     """
     Приводит изображение к строго квадратному формату 1:1 по принципу:
     scale to COVER -> center crop -> квадрат.
@@ -356,7 +356,7 @@ def make_square_cover(img: Image.Image, max_side: Optional[int] = 320) -> Image.
       center-crop с сохранением пропорций 1:1 и безопасное приведение к целевому размеру 320x320
       без искажения/растяжения пропорций (uniform scale).
     """
-    cleaned = trim_letterbox_black_bars(img)
+    cleaned = img if already_trimmed else trim_letterbox_black_bars(img)
     cw, ch = cleaned.size
     target_side = min(cw, ch)
     if max_side:
@@ -364,6 +364,8 @@ def make_square_cover(img: Image.Image, max_side: Optional[int] = 320) -> Image.
             target_side = max_side
         elif target_side > max_side:
             target_side = max_side
+    if cw == target_side and ch == target_side:
+        return cleaned
     return ImageOps.fit(cleaned, (target_side, target_side), Image.Resampling.LANCZOS)
 
 
@@ -597,10 +599,10 @@ def _process_remote_cover_bytes(data: bytes, target_path: Path) -> tuple[Optiona
         with Image.open(io.BytesIO(data)) as img:
             rgb_img = img.convert("RGB")
             cleaned = trim_letterbox_black_bars(rgb_img)
-            highres_img = make_square_cover(cleaned, max_side=None)
+            highres_img = make_square_cover(cleaned, max_side=None, already_trimmed=True)
             highres_img.save(highres_path, "JPEG", quality=95)
 
-            tg_img = make_square_cover(highres_img, max_side=320)
+            tg_img = make_square_cover(highres_img, max_side=320, already_trimmed=True)
             tg_img.save(thumb_path, "JPEG", quality=85)
             return thumb_path, highres_path
     except Exception:
@@ -1161,7 +1163,7 @@ def _find_or_convert_candidate_audio(
         try:
             import subprocess
             cmd = ["ffmpeg", "-y", "-i", str(alt_audio[0]), "-c:a", "aac", "-b:a", "192k", "-threads", "1", "-vn", str(emergency_out)]
-            res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=45)
             if res.returncode == 0 and emergency_out.exists() and emergency_out.stat().st_size > 1000:
                 alt_audio[0].unlink(missing_ok=True)
                 print(f"{req_tag}[DOWNLOADER] {cand_label}успешная конвертация в {emergency_out.name} ({emergency_out.stat().st_size} байт)", flush=True)
@@ -1402,12 +1404,13 @@ def _sync_download(
             if clean_core_title and custom_artist and requested_modifiers:
                 search_tasks.append(("soundcloud", f"scsearch3:{custom_artist} {clean_core_title} {mod_term}"))
 
-            executor = concurrent.futures.ThreadPoolExecutor(max_workers=len(search_tasks))
+            executor = concurrent.futures.ThreadPoolExecutor(max_workers=min(3, max(1, len(search_tasks))))
             try:
                 futures = {executor.submit(_fetch_candidates, q, src): src for src, q in search_tasks}
                 yt_futures = {f for f, src in futures.items() if src == "youtube"}
 
                 t_deadline = time.perf_counter() + 7.0
+                has_promising_yt = False
                 while futures and time.perf_counter() < t_deadline:
                     remaining_time = max(0.05, t_deadline - time.perf_counter())
                     done_batch, _ = concurrent.futures.wait(
@@ -1415,31 +1418,36 @@ def _sync_download(
                         timeout=min(0.15, remaining_time),
                         return_when=concurrent.futures.FIRST_COMPLETED
                     )
+                    if not done_batch:
+                        continue
+                    new_yt_entries = []
                     for f in done_batch:
-                        futures.pop(f, None)
+                        src = futures.pop(f, None)
                         try:
                             res = f.result()
                             if res:
                                 entries.extend(res)
+                                if src == "youtube":
+                                    new_yt_entries.extend(res)
                         except Exception:
                             pass
 
-                    # Адаптивное завершение: если все YouTube-задачи завершились и вернули хотя бы одного
-                    # действительно перспективного кандидата, даем медленным SoundCloud-задачам льготный лимит 0.8с.
-                    # Если все кандидаты YouTube мусорные/сомнительные (инверсии, несовпадение названия/артиста), НЕ обрываем SoundCloud на 0.8с.
-                    has_promising_yt = any(
-                        e.get("_source") == "youtube" and _is_candidate_promising(
-                            e,
-                            custom_artist=custom_artist,
-                            custom_title=custom_title,
-                            core_title_words=core_title_words,
-                            clean_search=clean_search,
-                            requested_modifiers=requested_modifiers,
-                            is_apple_music=is_apple_music,
-                            is_text_input=is_text_input
+                    # Адаптивное завершение: проверяем только новые YouTube-кандидаты,
+                    # если еще не найден перспективный.
+                    if not has_promising_yt and new_yt_entries:
+                        has_promising_yt = any(
+                            _is_candidate_promising(
+                                e,
+                                custom_artist=custom_artist,
+                                custom_title=custom_title,
+                                core_title_words=core_title_words,
+                                clean_search=clean_search,
+                                requested_modifiers=requested_modifiers,
+                                is_apple_music=is_apple_music,
+                                is_text_input=is_text_input
+                            )
+                            for e in new_yt_entries
                         )
-                        for e in entries
-                    )
                     all_yt_done = not any(f in futures for f in yt_futures)
                     if all_yt_done and has_promising_yt:
                         if t_deadline > time.perf_counter() + 0.8:
@@ -2398,27 +2406,11 @@ def _sync_download(
             raise ValueError("Возникла ошибка 47. Попробуйте другой запрос.")
         info = info["entries"][0]
 
-    audio_files = [f for f in output_dir.iterdir() if f.is_file() and f.suffix.lower() in [".m4a", ".mp3", ".mp4", ".aac"]]
+    audio_files = _find_or_convert_candidate_audio(output_dir, req_tag=req_tag)
     if not audio_files:
         existing = [f.name for f in output_dir.iterdir() if f.is_file()]
         print(f"{req_tag}[DOWNLOADER] ERROR: Аудиофайл не найден среди файлов в {output_dir}: {existing}", flush=True)
-        # Аварийная проверка: возможно yt-dlp сохранил аудио (.webm, .opus, .ogg), но постпроцессор не завершился
-        alt_audio = [f for f in output_dir.iterdir() if f.is_file() and f.suffix.lower() in [".webm", ".opus", ".ogg", ".flac", ".wav"]]
-        if alt_audio:
-            print(f"{req_tag}[DOWNLOADER] Обнаружен альтернативный аудиопоток {alt_audio[0].name}. Запускаем аварийное извлечение M4A через FFmpeg (-threads 1)...", flush=True)
-            emergency_out = output_dir / f"{alt_audio[0].stem}.m4a"
-            try:
-                import subprocess
-                cmd = ["ffmpeg", "-y", "-i", str(alt_audio[0]), "-c:a", "aac", "-b:a", "192k", "-threads", "1", "-vn", str(emergency_out)]
-                res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                if res.returncode == 0 and emergency_out.exists() and emergency_out.stat().st_size > 1000:
-                    audio_files = [emergency_out]
-                    alt_audio[0].unlink(missing_ok=True)
-            except Exception as em_err:
-                print(f"{req_tag}[DOWNLOADER] Аварийная конвертация не удалась: {em_err}", flush=True)
-
-        if not audio_files:
-            raise FileNotFoundError(f"Аудиофайл не был создан после обработки. (найдены файлы: {existing})")
+        raise FileNotFoundError(f"Аудиофайл не был создан после обработки. (найдены файлы: {existing})")
 
     audio_path = audio_files[0]
     filesize = audio_path.stat().st_size
@@ -2656,6 +2648,44 @@ def _build_fallback_queries(
     return deduped
 
 
+async def _finalize_remote_thumbnail(
+    audio: DownloadedAudio,
+    thumb_task: Optional[asyncio.Task],
+    custom_album: Optional[str],
+    preserve_existing_thumb: bool = False,
+) -> None:
+    """Дожидается загрузки обложки и вшивает её в теги в отдельном потоке (не блокируя event loop)."""
+    if thumb_task:
+        try:
+            downloaded_thumb, highres_cover = await thumb_task
+            if downloaded_thumb and downloaded_thumb.exists() and (not preserve_existing_thumb or not audio.thumbnail_path):
+                audio.thumbnail_path = downloaded_thumb
+            cover_to_embed = highres_cover if (highres_cover and highres_cover.exists()) else audio.thumbnail_path
+            if cover_to_embed and cover_to_embed.exists():
+                audio.cover_path = cover_to_embed
+                await asyncio.to_thread(
+                    _apply_custom_metadata,
+                    audio.file_path,
+                    audio.title,
+                    audio.artist,
+                    cover_to_embed,
+                    custom_album or audio.album,
+                )
+        except Exception:
+            pass
+    if audio.thumbnail_path and not audio.thumbnail_path.exists():
+        audio.thumbnail_path = None
+
+
+async def _cancel_thumb_task(thumb_task: Optional[asyncio.Task]) -> None:
+    if thumb_task and not thumb_task.done():
+        thumb_task.cancel()
+        try:
+            await thumb_task
+        except (asyncio.CancelledError, Exception):
+            pass
+
+
 async def download_track(
     query_or_url: str,
     custom_title: Optional[str] = None,
@@ -2671,7 +2701,7 @@ async def download_track(
     progress_callback: Optional[Callable[[str, int], None]] = None
 ) -> DownloadedAudio:
     """
-    Асинхронная функция загрузки трека в MP3.
+    Асинхронная функция загрузки трека.
     """
     req_tag = f"[MUSIC][request_id={request_id}] " if request_id else ""
     session_id = uuid.uuid4().hex
@@ -2710,26 +2740,14 @@ async def download_track(
         if expected_duration and expected_duration > 60 and audio.duration <= 35:
             raise ValueError("Возникла ошибка 50. Не удалось получить полный трек.")
 
-        if thumb_task:
-            try:
-                downloaded_thumb, highres_cover = await thumb_task
-                if downloaded_thumb and downloaded_thumb.exists():
-                    audio.thumbnail_path = downloaded_thumb
-                cover_to_embed = highres_cover if (highres_cover and highres_cover.exists()) else audio.thumbnail_path
-                if cover_to_embed and cover_to_embed.exists():
-                    audio.cover_path = cover_to_embed
-                    _apply_custom_metadata(audio.file_path, audio.title, audio.artist, cover_to_embed, album=custom_album or audio.album)
-            except Exception:
-                pass
-
-        if audio.thumbnail_path and not audio.thumbnail_path.exists():
-            audio.thumbnail_path = None
+        await _finalize_remote_thumbnail(audio, thumb_task, custom_album, preserve_existing_thumb=False)
 
         elapsed = time.time() - t_start
         print(f"{req_tag}[DOWNLOADER] [OK] Трек успешно получен за {elapsed:.2f} сек: {audio.title}", flush=True)
         return audio
     except asyncio.CancelledError:
         cancel_event.set()
+        await _cancel_thumb_task(thumb_task)
         shutil.rmtree(output_dir, ignore_errors=True)
         raise
     except Exception as primary_error:
@@ -2785,19 +2803,7 @@ async def download_track(
                     if expected_duration and expected_duration > 60 and audio.duration <= 35:
                         raise ValueError("Возникла ошибка 51. Не удалось получить полный трек.")
 
-                    if thumb_task:
-                        try:
-                            downloaded_thumb, highres_cover = await thumb_task
-                            if downloaded_thumb and downloaded_thumb.exists() and not audio.thumbnail_path:
-                                audio.thumbnail_path = downloaded_thumb
-                            cover_to_embed = highres_cover if (highres_cover and highres_cover.exists()) else audio.thumbnail_path
-                            if cover_to_embed and cover_to_embed.exists():
-                                audio.cover_path = cover_to_embed
-                                _apply_custom_metadata(audio.file_path, audio.title, audio.artist, cover_to_embed, album=custom_album or audio.album)
-                        except Exception:
-                            pass
-                    if audio.thumbnail_path and not audio.thumbnail_path.exists():
-                        audio.thumbnail_path = None
+                    await _finalize_remote_thumbnail(audio, thumb_task, custom_album, preserve_existing_thumb=True)
                     elapsed_fb = time.time() - t_start
                     print(f"{req_tag}[DOWNLOADER] [OK] Трек получен через YouTube Search Fallback за {elapsed_fb:.2f} сек: {audio.title}", flush=True)
                     return audio
@@ -2807,6 +2813,7 @@ async def download_track(
         is_direct_yt = bool(("youtube.com" in query_or_url or "youtu.be" in query_or_url) and not query_or_url.startswith("ytsearch"))
         if is_direct_yt:
             print(f"{req_tag}[DOWNLOADER] Прямая ссылка YouTube завершилась ошибкой ({primary_error}). Fallback в SoundCloud запрещён.", flush=True)
+            await _cancel_thumb_task(thumb_task)
             shutil.rmtree(output_dir, ignore_errors=True)
             raise primary_error
 
@@ -2837,24 +2844,13 @@ async def download_track(
                     if expected_duration and expected_duration > 60 and audio.duration <= 35:
                         raise ValueError("Возникла ошибка 52. Не удалось получить полный трек.")
 
-                    if thumb_task:
-                        try:
-                            downloaded_thumb, highres_cover = await thumb_task
-                            if downloaded_thumb and downloaded_thumb.exists() and not audio.thumbnail_path:
-                                audio.thumbnail_path = downloaded_thumb
-                            cover_to_embed = highres_cover if (highres_cover and highres_cover.exists()) else audio.thumbnail_path
-                            if cover_to_embed and cover_to_embed.exists():
-                                audio.cover_path = cover_to_embed
-                                _apply_custom_metadata(audio.file_path, audio.title, audio.artist, cover_to_embed, album=custom_album or audio.album)
-                        except Exception:
-                            pass
-                    if audio.thumbnail_path and not audio.thumbnail_path.exists():
-                        audio.thumbnail_path = None
+                    await _finalize_remote_thumbnail(audio, thumb_task, custom_album, preserve_existing_thumb=True)
                     elapsed_fb = time.time() - t_start
                     print(f"{req_tag}[DOWNLOADER] [OK] Трек получен через SoundCloud Fallback за {elapsed_fb:.2f} сек: {audio.title}", flush=True)
                     return audio
                 except Exception as sc_err:
                     print(f"{req_tag}[DOWNLOADER] Fallback SoundCloud '{fb_q}' не удался: {sc_err}", flush=True)
 
+        await _cancel_thumb_task(thumb_task)
         shutil.rmtree(output_dir, ignore_errors=True)
         raise primary_error

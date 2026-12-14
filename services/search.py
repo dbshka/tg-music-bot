@@ -92,15 +92,19 @@ class SearchSession:
 
 
 class SearchCache:
-    """Кэш результатов поиска в оперативной памяти с автоочисткой по TTL."""
-    def __init__(self, ttl_seconds: int = 3600):
+    """Кэш результатов поиска в оперативной памяти с автоочисткой по TTL и ограничением размера."""
+    def __init__(self, ttl_seconds: int = 3600, maxsize: int = 200):
         self._cache: Dict[str, SearchSession] = {}
         self._ttl = ttl_seconds
+        self._maxsize = maxsize
 
     def save(self, query: str, items: List[SearchItem]) -> str:
         self._cleanup()
         session_id = uuid.uuid4().hex[:10]
         self._cache[session_id] = SearchSession(query=query, items=items, created_at=time.time())
+        while len(self._cache) > self._maxsize:
+            oldest_key = next(iter(self._cache))
+            self._cache.pop(oldest_key, None)
         return session_id
 
     def get(self, session_id: str) -> Optional[SearchSession]:
@@ -115,6 +119,7 @@ class SearchCache:
 
 
 search_cache = SearchCache()
+_SEARCH_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="search_yt")
 
 
 # ============================================================================
@@ -332,18 +337,22 @@ class YoutubeMusicSearchIE(YoutubeTabBaseInfoExtractor, SearchInfoExtractor):
         return super()._music_reponsive_list_entry(renderer)
 
 
+_ytmsearch_registered = False
+
+
 def register_ytmsearch_extractor():
-    """Гарантирует регистрацию кастомного экстрактора ytmsearch в yt-dlp."""
+    """Лениво регистрирует кастомный экстрактор ytmsearch в yt-dlp (не загружает 1800+ экстракторов при старте)."""
+    global _ytmsearch_registered
+    if _ytmsearch_registered and 'YoutubeMusicSearchIE' in _extractors_context.value:
+        return
     try:
         import yt_dlp.extractor
         yt_dlp.extractor.import_extractors()
         if 'YoutubeMusicSearchIE' not in _extractors_context.value:
             _extractors_context.value = {'YoutubeMusicSearchIE': YoutubeMusicSearchIE, **_extractors_context.value}
+        _ytmsearch_registered = True
     except Exception as e:
         logger.debug("ytmsearch extractor registration notice: %s", e)
-
-
-register_ytmsearch_extractor()
 
 
 # ============================================================================
@@ -371,14 +380,20 @@ VENUE_EVENT_PATTERNS = [
 ]
 
 
+_LIVE_MARKER_PATTERNS: Tuple[Tuple[str, re.Pattern], ...] = tuple(
+    (m, re.compile(r'(?<!\w)' + re.escape(m) + r'(?!\w)'))
+    for m in LIVE_MARKERS
+)
+
+
 def detect_is_live(text: str) -> bool:
     """
     Определяет, является ли кандидат записью живого выступления, концерта или фестиваля.
     Не штрафует обычные треки, где город является частью названия.
     """
     cleaned = text.lower()
-    for m in LIVE_MARKERS:
-        if re.search(r'(?<!\w)' + re.escape(m) + r'(?!\w)', cleaned):
+    for m, pat in _LIVE_MARKER_PATTERNS:
+        if m in cleaned and pat.search(cleaned):
             return True
     for pat in VENUE_EVENT_PATTERNS:
         if pat.search(cleaned):
@@ -675,13 +690,12 @@ def search_inline_tracks_sync(query: str, limit: int = 5) -> Tuple[List[SearchIt
     has_sub_query = bool(q_title and q_title.lower() != search_term.lower() and len(q_title) >= 3)
 
     if has_sub_query:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
-            f_main = executor.submit(_extract_source_items, "ytm", search_term, ytm_limit)
-            f_sub = executor.submit(_extract_source_items, "ytm", q_title, 8)
-            done, _ = concurrent.futures.wait([f_main, f_sub], timeout=7.0)
-            res_main = f_main.result() if f_main in done else []
-            res_sub = f_sub.result() if f_sub in done else []
-            ytm_candidates = res_main + res_sub
+        f_main = _SEARCH_EXECUTOR.submit(_extract_source_items, "ytm", search_term, ytm_limit)
+        f_sub = _SEARCH_EXECUTOR.submit(_extract_source_items, "ytm", q_title, 8)
+        done, _ = concurrent.futures.wait([f_main, f_sub], timeout=7.0)
+        res_main = f_main.result() if f_main in done else []
+        res_sub = f_sub.result() if f_sub in done else []
+        ytm_candidates = res_main + res_sub
     else:
         ytm_candidates = _extract_source_items("ytm", search_term, ytm_limit)
 
@@ -700,12 +714,11 @@ def search_inline_tracks_sync(query: str, limit: int = 5) -> Tuple[List[SearchIt
     if len(suitable_ytm) < min(limit, 2):
         yt_fb_limit = max(8, limit * 2)
         sc_fb_limit = 5
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
-            f_yt = executor.submit(_extract_source_items, "yt", search_term, yt_fb_limit)
-            f_sc = executor.submit(_extract_source_items, "sc", search_term, sc_fb_limit)
-            done, _ = concurrent.futures.wait([f_yt, f_sc], timeout=7.0)
-            fb_yt = f_yt.result() if f_yt in done else []
-            fb_sc = f_sc.result() if f_sc in done else []
+        f_yt = _SEARCH_EXECUTOR.submit(_extract_source_items, "yt", search_term, yt_fb_limit)
+        f_sc = _SEARCH_EXECUTOR.submit(_extract_source_items, "sc", search_term, sc_fb_limit)
+        done, _ = concurrent.futures.wait([f_yt, f_sc], timeout=7.0)
+        fb_yt = f_yt.result() if f_yt in done else []
+        fb_sc = f_sc.result() if f_sc in done else []
 
         fallback_items = fb_yt + fb_sc
         if canonical_duration is None:

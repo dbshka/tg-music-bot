@@ -30,8 +30,8 @@ def get_shared_session() -> aiohttp.ClientSession:
 
     if needs_new:
         connector = aiohttp.TCPConnector(
-            limit=50,
-            limit_per_host=10,
+            limit=30,
+            limit_per_host=8,
             keepalive_timeout=30,
             enable_cleanup_closed=True,
             ttl_dns_cache=300

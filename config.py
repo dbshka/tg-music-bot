@@ -155,28 +155,46 @@ def _setup_cookies() -> Path:
 
 COOKIES_FILE = _setup_cookies()
 
+_COOKIES_INFO_CACHE: Optional[tuple] = None
+
 
 def get_cookies_info() -> dict:
-    """Возвращает актуальную информацию о cookies."""
+    """Возвращает актуальную информацию о cookies с кэшированием по (path, mtime_ns, size)."""
+    global _COOKIES_INFO_CACHE
     target = COOKIES_FILE
-    # Если в первый раз не нашлось, повторно проверим
-    if not target.exists() or target.stat().st_size < 30:
-        target = _setup_cookies()
+    try:
+        st = target.stat()
+    except OSError:
+        st = None
 
-    if target.exists() and target.stat().st_size > 30:
+    # Если в первый раз не нашлось, повторно проверим
+    if st is None or st.st_size < 30:
+        target = _setup_cookies()
+        try:
+            st = target.stat()
+        except OSError:
+            st = None
+
+    if st is not None and st.st_size > 30:
+        cache_sig = (str(target), st.st_mtime_ns, st.st_size)
+        if _COOKIES_INFO_CACHE is not None and _COOKIES_INFO_CACHE[0] == cache_sig:
+            return dict(_COOKIES_INFO_CACHE[1])
         try:
             content = target.read_text(encoding="utf-8", errors="ignore")
             lines = [l for l in content.splitlines() if l.strip() and not l.startswith("#")]
-            has_auth = any(token in content for token in ["LOGIN_INFO", "SAPISID", "__Secure-1PSID", "__Secure-3PSID"])
-            return {
+            has_auth = any(token in content for token in ("LOGIN_INFO", "SAPISID", "__Secure-1PSID", "__Secure-3PSID"))
+            info = {
                 "active": True,
                 "path": str(target),
-                "size": target.stat().st_size,
+                "size": st.st_size,
                 "cookie_count": len(lines),
                 "is_authenticated": has_auth
             }
+            _COOKIES_INFO_CACHE = (cache_sig, info)
+            return dict(info)
         except Exception:
             pass
+    _COOKIES_INFO_CACHE = None
     return {
         "active": False,
         "path": str(target),

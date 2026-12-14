@@ -49,6 +49,7 @@ from services.database import (
     delete_cached_track_async,
     normalize_cache_key,
     save_cached_track_async,
+    save_cached_tracks_batch_async,
     invalidate_cached_file_id_async
 )
 from services.identity import (
@@ -70,6 +71,14 @@ from handlers.tag_editor import get_audio_edit_keyboard
 logger = logging.getLogger(__name__)
 
 router = Router(name="music_router")
+_BACKGROUND_TASKS: set = set()
+
+
+def _track_bg_task(coro) -> asyncio.Task:
+    task = asyncio.create_task(coro)
+    _BACKGROUND_TASKS.add(task)
+    task.add_done_callback(_BACKGROUND_TASKS.discard)
+    return task
 
 
 class SearchFSM(StatesGroup):
@@ -422,6 +431,12 @@ class DownloadProgressUpdater:
         self.stage: str = "downloading"
         self._closed: bool = False
         self._edit_lock = asyncio.Lock()
+        self._tasks: set = set()
+
+    def _spawn(self, coro):
+        task = asyncio.create_task(coro)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
 
     def on_progress(self, stage: str, pct: int):
         if self._closed or not self.status_msg or not self.loop or self.loop.is_closed():
@@ -441,11 +456,11 @@ class DownloadProgressUpdater:
                 self.stage = "processing"
                 if now - self.last_edit_time < 0.8:
                     delay = max(0.1, 0.8 - (now - self.last_edit_time))
-                    asyncio.create_task(self._delayed_processing_edit(delay))
+                    self._spawn(self._delayed_processing_edit(delay))
                 else:
                     self.last_edit_time = now
                     text = f"Обработка аудио: <b>{html.escape(self.display_title)}</b>{self.platform_label}"
-                    asyncio.create_task(self._safe_edit(text))
+                    self._spawn(self._safe_edit(text))
             return
 
         if stage == "downloading" and self.stage == "downloading":
@@ -461,7 +476,7 @@ class DownloadProgressUpdater:
             self.last_pct = clamped_pct
             self.last_edit_time = now
             text = f"Загрузка: <b>{html.escape(self.display_title)}</b>{self.platform_label}\nПрогресс: {clamped_pct}%"
-            asyncio.create_task(self._safe_edit(text))
+            self._spawn(self._safe_edit(text))
 
     async def _delayed_processing_edit(self, delay: float):
         await asyncio.sleep(delay)
@@ -484,6 +499,10 @@ class DownloadProgressUpdater:
 
     def close(self):
         self._closed = True
+        for t in list(self._tasks):
+            if not t.done():
+                t.cancel()
+        self._tasks.clear()
 
 
 def _cached_audio_mismatch(cached, variant, expected_duration):
@@ -858,27 +877,30 @@ async def _execute_download_and_send(
         t_telegram = time.perf_counter() - t_u0
         print(f"[MUSIC][request_id={req_id}] send_audio SUCCESS in {t_telegram:.2f}s", flush=True)
 
-        # Сохраняем в кэш для мгновенной отдачи будущим запросам с учетом варианта
+        # Сохраняем в кэш одной транзакцией для мгновенной отдачи будущим запросам с учетом варианта
         if sent_msg.audio and sent_msg.audio.file_id:
-            await save_cached_track_async(
-                query=cache_key,
-                file_id=sent_msg.audio.file_id,
-                title=downloaded_audio.title,
-                artist=downloaded_audio.artist,
-                duration=downloaded_audio.duration,
-                variant=variant
-            )
-            if downloaded_audio.artist and downloaded_audio.title:
-                await save_cached_track_async(
-                    query=f"{downloaded_audio.artist} - {downloaded_audio.title}",
-                    file_id=sent_msg.audio.file_id,
-                    title=downloaded_audio.title,
-                    artist=downloaded_audio.artist,
-                    duration=downloaded_audio.duration,
-                    variant=variant
+            cache_entries = [
+                (
+                    cache_key,
+                    sent_msg.audio.file_id,
+                    downloaded_audio.title,
+                    downloaded_audio.artist,
+                    downloaded_audio.duration,
+                    variant,
                 )
+            ]
+            if downloaded_audio.artist and downloaded_audio.title:
+                cache_entries.append((
+                    f"{downloaded_audio.artist} - {downloaded_audio.title}",
+                    sent_msg.audio.file_id,
+                    downloaded_audio.title,
+                    downloaded_audio.artist,
+                    downloaded_audio.duration,
+                    variant,
+                ))
+            await save_cached_tracks_batch_async(cache_entries)
             if source_type == "youtube" and variant == "original":
-                asyncio.create_task(
+                _track_bg_task(
                     save_persistent_track_async(
                         source_key=source_key,
                         source_type=source_type,

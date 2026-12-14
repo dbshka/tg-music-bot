@@ -32,8 +32,17 @@ from services.identity import (
     TrackIdentity,
     VariantIdentity
 )
-from services.security import is_safe_url, safe_unshorten_url
+from services.security import is_safe_url, is_safe_url_async, safe_unshorten_url
 from services.yandex_vk import resolve_yandex_music_track, resolve_vk_music_track
+
+_ORIG_IS_SAFE_URL = is_safe_url
+
+
+async def _check_url_safe(url: str) -> Tuple[bool, str]:
+    """Использует неблокирующую is_safe_url_async, сохраняя совместимость с моками is_safe_url в тестах."""
+    if is_safe_url is _ORIG_IS_SAFE_URL:
+        return await is_safe_url_async(url)
+    return await asyncio.to_thread(is_safe_url, url)
 
 logger = logging.getLogger(__name__)
 
@@ -479,14 +488,6 @@ async def resolve_text_to_track_info(query: str) -> ExtractedTrack:
 
     # 4. Резервный поиск по оригинальному тексту (редкий звук, инди, кириллица, SoundCloud)
     # ВСЕГДА сохраняем оригинальный запрос пользователя (не подменяя его на qwerty)
-    parsed_artist, parsed_title = None, clean_q
-    for sep in [" — ", " - ", " – "]:
-        if sep in clean_q:
-            parts = clean_q.split(sep, 1)
-            if parts[0].strip() and parts[1].strip():
-                parsed_artist, parsed_title = parts[0].strip(), parts[1].strip()
-                break
-
     res = ExtractedTrack(
         platform="TextSearch",
         target=f"ytsearch5:{clean_q}",
@@ -899,7 +900,7 @@ async def resolve_track_url(url: str, session: Optional[aiohttp.ClientSession] =
         if cached is not None:
             return cached
 
-    is_safe, _ = await asyncio.to_thread(is_safe_url, url)
+    is_safe, _ = await _check_url_safe(url)
     if not is_safe:
         raise ValueError("Возникла ошибка 25. Проверьте ссылку и попробуйте ещё раз.")
 
@@ -908,7 +909,7 @@ async def resolve_track_url(url: str, session: Optional[aiohttp.ClientSession] =
     if not spotify_track:
         resolved_url = await _unshorten_url(url, session)
         if resolved_url != url:
-            is_safe_after, _ = await asyncio.to_thread(is_safe_url, resolved_url)
+            is_safe_after, _ = await _check_url_safe(resolved_url)
             if not is_safe_after:
                 raise ValueError("Возникла ошибка 26. Проверьте ссылку и попробуйте ещё раз.")
         url = resolved_url

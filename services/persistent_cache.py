@@ -17,13 +17,26 @@ from config import (
 )
 from services.http_client import get_shared_session
 from services.identity import clean_unicode_text
-from services.database import LRUMemoryCache, save_cached_track_async, invalidate_cached_file_id_async
+from services.database import (
+    LRUMemoryCache,
+    save_cached_track_async,
+    save_cached_tracks_batch_async,
+    invalidate_cached_file_id_async,
+)
 
 logger = logging.getLogger(__name__)
 
 # L1 In-Memory кэш для треков и поисковых результатов
 _PERSISTENT_TRACK_L1 = LRUMemoryCache(maxsize=1000, ttl_seconds=86400)
 _PERSISTENT_SEARCH_L1 = LRUMemoryCache(maxsize=500, ttl_seconds=SEARCH_CACHE_TTL_SECONDS)
+_BACKGROUND_TASKS: set = set()
+
+
+def _track_bg_task(coro) -> asyncio.Task:
+    task = asyncio.create_task(coro)
+    _BACKGROUND_TASKS.add(task)
+    task.add_done_callback(_BACKGROUND_TASKS.discard)
+    return task
 
 # Интервал троттлинга обновления last_used_at в Cloudflare D1 (секунды)
 # Защищает лимит 100k daily writes: запись происходит не чаще одного раза в час для популярного трека
@@ -563,7 +576,7 @@ async def get_persistent_track_async(
         now_ts = int(time.time())
         if (now_ts - item.last_used_at) >= LAST_USED_UPDATE_INTERVAL_SECONDS:
             item.last_used_at = now_ts
-            asyncio.create_task(
+            _track_bg_task(
                 _update_last_used_at_safe(source_key, now_ts, c)
             )
         return item
@@ -638,23 +651,13 @@ async def save_persistent_track_async(
     # 1. Сохраняем в L1 RAM кэш
     _PERSISTENT_TRACK_L1.set(source_key, item.to_dict())
 
-    # 2. Сохраняем в локальный SQLite (для совместимости с локальным поиском)
+    # 2. Сохраняем в локальный SQLite одной транзакцией (для совместимости с локальным поиском)
     try:
+        batch_rows = []
         if safe_art and safe_tit:
-            await save_cached_track_async(
-                query=f"{safe_art} - {safe_tit}",
-                file_id=safe_file_id,
-                title=safe_tit,
-                artist=safe_art,
-                duration=dur_val or 0
-            )
-        await save_cached_track_async(
-            query=source_key,
-            file_id=safe_file_id,
-            title=safe_tit,
-            artist=safe_art or "Unknown Artist",
-            duration=dur_val or 0
-        )
+            batch_rows.append((f"{safe_art} - {safe_tit}", safe_file_id, safe_tit, safe_art, dur_val or 0, "original"))
+        batch_rows.append((source_key, safe_file_id, safe_tit, safe_art or "Unknown Artist", dur_val or 0, "original"))
+        await save_cached_tracks_batch_async(batch_rows)
     except Exception as sq_err:
         logger.debug("Local SQLite sync save skipped: %s", sq_err)
 
@@ -788,7 +791,7 @@ async def get_persistent_search_results_async(
                 logger.warning("Error decoding search_cache JSON: %s", e)
         else:
             # Истекший кэш — фоновое удаление
-            asyncio.create_task(
+            _track_bg_task(
                 c.execute_query("DELETE FROM search_cache WHERE query_key = ?", [norm_key])
             )
 

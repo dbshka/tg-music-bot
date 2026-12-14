@@ -14,8 +14,16 @@ from aiogram.types import BotCommand
 
 from aiogram.fsm.storage.memory import MemoryStorage
 
-from config import BOT_TOKEN, PROXY, CUSTOM_API_SERVER, DOWNLOADS_DIR, BOT_VERSION, get_cookies_info
-from services.database import init_db
+from config import (
+    BOT_TOKEN,
+    PROXY,
+    CUSTOM_API_SERVER,
+    DOWNLOADS_DIR,
+    BOT_VERSION,
+    get_cookies_info,
+    get_sanitized_proxy_info,
+)
+from services.database import init_db, close_db_connections
 from services.http_client import close_shared_session
 from services.vless_proxy import start_vless_proxy, stop_vless_proxy
 from handlers.admin import router as admin_router
@@ -88,7 +96,7 @@ async def main():
         "api": api_server
     }
     if PROXY:
-        logger.info("Используется прокси: %s", PROXY)
+        logger.info("Используется прокси: %s", get_sanitized_proxy_info(PROXY))
         session_kwargs["proxy"] = PROXY
 
     session = IPv4AiohttpSession(**session_kwargs)
@@ -151,11 +159,11 @@ async def main():
     except Exception:
         pass
 
-    # Запуск VLESS / Happ VPN прокси (если задана переменная VLESS_URL)
-    vless_proc = start_vless_proxy()
-
-    # Запуск фонового веб-сервера (для UptimeRobot и защиты от сна на Hugging Face / Render / Koyeb)
+    # Запуск фонового веб-сервера ДО инициализации прокси/Telegram, чтобы Render healthcheck отвечал мгновенно
     runner = await start_healthcheck_server()
+
+    # Запуск VLESS / Happ VPN прокси в отдельном потоке (если задана переменная VLESS_URL)
+    vless_proc = await asyncio.to_thread(start_vless_proxy)
 
     try:
         # Сброс висящих обновлений
@@ -164,14 +172,6 @@ async def main():
         logger.info("✅ Бот успешно подключен к Telegram как @%s!", bot_user.username)
 
         try:
-            await bot.set_my_commands([
-                BotCommand(command="start", description="Главное меню"),
-                BotCommand(command="search", description="Поиск трека"),
-                BotCommand(command="donate", description="Поддержать проект"),
-                BotCommand(command="cancel", description="Отменить действие"),
-                BotCommand(command="help", description="Как пользоваться"),
-            ])
-            # Окно «Что умеет этот бот?», отображаемое по центру чата до нажатия «Старт»
             bot_description = (
                 "Поиск и загрузка музыки в MP3.\n\n"
                 "Отправьте ссылку на трек или напишите:\n"
@@ -186,9 +186,19 @@ async def main():
                 "• Яндекс Музыка\n\n"
                 "Формат аудио: MP3."
             )
-            await bot.set_my_description(description=bot_description)
-            await bot.set_my_short_description(
-                short_description="Поиск и загрузка треков из Spotify, Apple Music, YouTube, SoundCloud и Яндекс Музыки в MP3."
+            await asyncio.gather(
+                bot.set_my_commands([
+                    BotCommand(command="start", description="Главное меню"),
+                    BotCommand(command="search", description="Поиск трека"),
+                    BotCommand(command="donate", description="Поддержать проект"),
+                    BotCommand(command="cancel", description="Отменить действие"),
+                    BotCommand(command="help", description="Как пользоваться"),
+                ]),
+                bot.set_my_description(description=bot_description),
+                bot.set_my_short_description(
+                    short_description="Поиск и загрузка треков из Spotify, Apple Music, YouTube, SoundCloud и Яндекс Музыки в MP3."
+                ),
+                return_exceptions=True,
             )
         except Exception as e:
             logger.debug("Не удалось обновить меню команд и описание: %s", e)
@@ -214,6 +224,7 @@ async def main():
         logger.exception("Непредвиденная ошибка при работе бота: %s", e)
     finally:
         stop_vless_proxy()
+        close_db_connections()
         if runner:
             await runner.cleanup()
         await close_shared_session()

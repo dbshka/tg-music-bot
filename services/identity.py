@@ -276,6 +276,45 @@ def parse_speed_multiplier(text: Optional[str]) -> Optional[float]:
 # 4. Modifier Extraction
 # -------------------------------------------------------------
 
+_TRACK_MODIFIER_PATTERNS: Tuple[Tuple[str, re.Pattern], ...] = tuple(
+    (mod, re.compile(r'(?<!\w)' + re.escape(mod) + r'(?!\w)'))
+    for mod in sorted(TRACK_MODIFIERS, key=len, reverse=True)
+)
+_ALL_MODIFIERS_STRIP_PATTERNS: Tuple[Tuple[str, re.Pattern], ...] = tuple(
+    (mod, re.compile(r'(?<!\w)' + re.escape(mod) + r'(?!\w)'))
+    for mod in sorted(TRACK_MODIFIERS | PERFORMANCE_MODIFIERS, key=len, reverse=True)
+)
+
+_SLOW_BRACKET_RE = re.compile(r'[\(\[\{][^\)\]\}]*\bslow\b[^\)\]\}]*[\)\]\}]')
+_SLOW_SEP_END_RE = re.compile(r'[\-_/|]\s*slow[\s.,!]*$')
+_SLOW_COMBO_RE = re.compile(r'\bslow\s*(?:[+&]|and)?\s*(?:reverb|pitch|edit|version|down)\b')
+_SLOW_TRAIL_RE = re.compile(r'(?:[\s\-_/|]|^)slow[\s.,!]*$')
+_SLOW_FALSE_POS_RE = re.compile(r'\b(?:go|walk|talk|drive|move|run|too)\s+slow[\s.,!]*$')
+
+_LIVE_BRACKET_RE = re.compile(r'[\(\[\{][^\)\]\}]*\blive\b[^\)\]\}]*[\)\]\}]')
+_LIVE_SEP_END_RE = re.compile(r'[\-_/|]\s*live[\s.,!]*$')
+_LIVE_CTX_RE = re.compile(r'\blive\s+(?:at|in|from|@|acoustic|session|sessions|version|performance|concert|tour|recording|19\d\d|20\d\d)\b')
+_LIVE_TRAIL_RE = re.compile(r'(?:[\s\-_/|]|^)live[\s.,!]*$')
+_LIVE_FALSE_POS_RE = re.compile(r'\b(?:to|i|we|you|they|he|she|it|do|shall|will|can|could|would|might|must|long|wanna|born\s+to|live\s+to)\s+live[\s.,!]*$')
+
+_DRUM_BRACKET_RE = re.compile(r'[\(\[\{][^\)\]\}]*\b(?:drums?|барабан[ыа]?)\b[^\)\]\}]*[\)\]\}]')
+_DRUM_WITH_RE = re.compile(r'\b(?:with|on|and|с|со|под)\s+(?:drums?|барабан(?:ами|ы|а)?)\b')
+_DRUM_CTX_RE = re.compile(r'\b(?:drums?|барабан[ыа]?)\s+(?:version|ver|edit|mix|remix|cover|rework|beat|solo|track|instrumental)\b')
+_DRUM_SEP_END_RE = re.compile(r'[\-_/|]\s*(?:drums?|барабан[ыа]?)[\s.,!]*$')
+
+_EMPTY_BRACKETS_RE = re.compile(r'[\(\[\{]\s*[\)\]\}]')
+_WHITESPACE_RE = re.compile(r'\s+')
+_WORD_TOKENS_RE = re.compile(r'[\w]+')
+_FEAT_BRACKET_RE = re.compile(r'[\(\[][^\)\]]*(?:feat\.?|ft\.?|featuring|prod\.?|prod\s+by)[^\)\]]*[\)\]]')
+_FEAT_TAIL_RE = re.compile(r'\b(?:feat\.?|ft\.?|featuring|prod\.?|prod\s+by)\b.*$')
+_SPEED_MULT_STRIP_RE = re.compile(r'\b(?:0\.[5-9]\d?|1\.\d{1,2}|2(?:\.0)?)\s*x\b')
+_SPEED_PCT_STRIP_RE = re.compile(r'\b(?:[5-9]\d|1[0-9]\d|200)\s*%\s*(?:speed|скорость)?\b')
+_PART_NUM_RE = re.compile(r'\b(?:pt|part|часть)\s*(\d+|[ivx]+)\b')
+_LEADING_ARTICLE_RE = re.compile(r'^(?:the|a|an)\s+', re.IGNORECASE)
+_NON_WORD_SPACE_RE = re.compile(r'[\W_]+')
+_REPEAT_CHAR_RE = re.compile(r'(.)\1+')
+
+
 def extract_modifiers(text: Optional[str], ignore_words: Optional[Set[str]] = None) -> Set[str]:
     """
     Извлекает множество модификаторов трека с учетом границ слов и контекста.
@@ -286,24 +325,23 @@ def extract_modifiers(text: Optional[str], ignore_words: Optional[Set[str]] = No
     found = set()
     norm_ignores = {clean_unicode_text(w).lower() for w in ignore_words} if ignore_words else set()
 
-    for mod in TRACK_MODIFIERS:
-        pattern = r'(?<!\w)' + re.escape(mod) + r'(?!\w)'
-        if re.search(pattern, cleaned):
+    for mod, pattern in _TRACK_MODIFIER_PATTERNS:
+        if mod in cleaned and pattern.search(cleaned):
             if norm_ignores and mod in norm_ignores:
                 continue
             found.add(mod)
 
     # Контекстная проверка слова "slow"
-    if not ("slow" in norm_ignores or "slowed" in found or "super slow" in found or "slow version" in found):
+    if "slow" in cleaned and not ("slow" in norm_ignores or "slowed" in found or "super slow" in found or "slow version" in found):
         is_slow_mod = False
-        if re.search(r'[\(\[\{][^\)\]\}]*\bslow\b[^\)\]\}]*[\)\]\}]', cleaned):
+        if _SLOW_BRACKET_RE.search(cleaned):
             is_slow_mod = True
-        elif re.search(r'[\-_/|]\s*slow[\s.,!]*$', cleaned):
+        elif _SLOW_SEP_END_RE.search(cleaned):
             is_slow_mod = True
-        elif re.search(r'\bslow\s*(?:[+&]|and)?\s*(?:reverb|pitch|edit|version|down)\b', cleaned):
+        elif _SLOW_COMBO_RE.search(cleaned):
             is_slow_mod = True
-        elif re.search(r'(?:[\s\-_/|]|^)slow[\s.,!]*$', cleaned):
-            if not re.search(r'\b(?:go|walk|talk|drive|move|run|too)\s+slow[\s.,!]*$', cleaned):
+        elif _SLOW_TRAIL_RE.search(cleaned):
+            if not _SLOW_FALSE_POS_RE.search(cleaned):
                 is_slow_mod = True
         if is_slow_mod:
             found.add("slow")
@@ -311,36 +349,40 @@ def extract_modifiers(text: Optional[str], ignore_words: Optional[Set[str]] = No
     # Контекстная проверка слова "live"
     if not ("live" in norm_ignores or "лайв" in found or "концерт" in found):
         is_live_mod = False
-        if re.search(r'[\(\[\{][^\)\]\}]*\blive\b[^\)\]\}]*[\)\]\}]', cleaned):
-            is_live_mod = True
-        elif re.search(r'[\-_/|]\s*live[\s.,!]*$', cleaned):
-            is_live_mod = True
-        elif re.search(r'\blive\s+(?:at|in|from|@|acoustic|session|sessions|version|performance|concert|tour|recording|19\d\d|20\d\d)\b', cleaned):
-            is_live_mod = True
+        if "live" in cleaned:
+            if _LIVE_BRACKET_RE.search(cleaned):
+                is_live_mod = True
+            elif _LIVE_SEP_END_RE.search(cleaned):
+                is_live_mod = True
+            elif _LIVE_CTX_RE.search(cleaned):
+                is_live_mod = True
+            elif any(pm in cleaned for pm in PERFORMANCE_MODIFIERS):
+                is_live_mod = True
+                found.add("performance")
+            elif _LIVE_TRAIL_RE.search(cleaned):
+                if not _LIVE_FALSE_POS_RE.search(cleaned):
+                    is_live_mod = True
         elif any(pm in cleaned for pm in PERFORMANCE_MODIFIERS):
             is_live_mod = True
             found.add("performance")
-        elif re.search(r'(?:[\s\-_/|]|^)live[\s.,!]*$', cleaned):
-            if not re.search(r'\b(?:to|i|we|you|they|he|she|it|do|shall|will|can|could|would|might|must|long|wanna|born\s+to|live\s+to)\s+live[\s.,!]*$', cleaned):
-                is_live_mod = True
         if is_live_mod:
             found.add("live")
 
     # Числовой множитель
-    if parse_speed_multiplier(cleaned) is not None:
+    if ("x" in cleaned or "%" in cleaned) and parse_speed_multiplier(cleaned) is not None:
         found.add("speed_multiplier")
 
     # Барабаны (только в контексте явной модификации, а не как самостоятельное слово артиста/трека)
-    if not ("drum" in norm_ignores or "drums" in norm_ignores or "барабаны" in norm_ignores or "барабан" in norm_ignores):
+    if ("drum" in cleaned or "барабан" in cleaned) and not ("drum" in norm_ignores or "drums" in norm_ignores or "барабаны" in norm_ignores or "барабан" in norm_ignores):
         is_drum_mod = False
-        if re.search(r'[\(\[\{][^\)\]\}]*\b(?:drums?|барабан[ыа]?)\b[^\)\]\}]*[\)\]\}]', cleaned):
+        if _DRUM_BRACKET_RE.search(cleaned):
             is_drum_mod = True
-        elif re.search(r'\b(?:with|on|and|с|со|под)\s+(?:drums?|барабан(?:ами|ы|а)?)\b', cleaned):
+        elif _DRUM_WITH_RE.search(cleaned):
             is_drum_mod = True
-        elif re.search(r'\b(?:drums?|барабан[ыа]?)\s+(?:version|ver|edit|mix|remix|cover|rework|beat|solo|track|instrumental)\b', cleaned):
+        elif _DRUM_CTX_RE.search(cleaned):
             is_drum_mod = True
-        elif re.search(r'[\-_/|]\s*(?:drums?|барабан[ыа]?)[\s.,!]*$', cleaned):
-            prefix = re.sub(r'[\-_/|]\s*(?:drums?|барабан[ыа]?)[\s.,!]*$', '', cleaned).strip()
+        elif _DRUM_SEP_END_RE.search(cleaned):
+            prefix = _DRUM_SEP_END_RE.sub('', cleaned).strip()
             if prefix and len(prefix) > 2:
                 is_drum_mod = True
         if is_drum_mod:
@@ -568,24 +610,25 @@ def _extract_core_title_words_cached(title: Optional[str], artist: Optional[str]
     raw = clean_unicode_text(title).lower()
 
     # 1. Удаляем feat/ft/prod конструкции в скобках и без скобок (например 'Rich Flex ft. 21 Savage')
-    raw = re.sub(r'[\(\[][^\)\]]*(?:feat\.?|ft\.?|featuring|prod\.?|prod\s+by)[^\)\]]*[\)\]]', ' ', raw)
-    raw = re.sub(r'\b(?:feat\.?|ft\.?|featuring|prod\.?|prod\s+by)\b.*$', ' ', raw)
-    raw = re.sub(r'\b(?:0\.[5-9]\d?|1\.\d{1,2}|2(?:\.0)?)\s*x\b', ' ', raw)
-    raw = re.sub(r'\b(?:[5-9]\d|1[0-9]\d|200)\s*%\s*(?:speed|скорость)?\b', ' ', raw)
-    for mod in sorted(TRACK_MODIFIERS | PERFORMANCE_MODIFIERS, key=len, reverse=True):
-        raw = re.sub(r'(?<!\w)' + re.escape(mod) + r'(?!\w)', ' ', raw)
+    raw = _FEAT_BRACKET_RE.sub(' ', raw)
+    raw = _FEAT_TAIL_RE.sub(' ', raw)
+    raw = _SPEED_MULT_STRIP_RE.sub(' ', raw)
+    raw = _SPEED_PCT_STRIP_RE.sub(' ', raw)
+    for mod, pat in _ALL_MODIFIERS_STRIP_PATTERNS:
+        if mod in raw:
+            raw = pat.sub(' ', raw)
 
-    raw_tokens = set(re.findall(r'[\w]+', raw))
+    raw_tokens = set(_WORD_TOKENS_RE.findall(raw))
     if artist:
         artist_clean = clean_unicode_text(artist).lower()
-        artist_tokens = set(re.findall(r'[\w]+', artist_clean))
+        artist_tokens = set(_WORD_TOKENS_RE.findall(artist_clean))
         if raw_tokens and raw_tokens.issubset(artist_tokens):
             return tuple(sorted(t for t in raw_tokens if len(t) >= 1))
         for aw in artist_tokens:
-            if len(aw) >= 2:
+            if len(aw) >= 2 and aw in raw:
                 raw = re.sub(r'(?<!\w)' + re.escape(aw) + r'(?!\w)', ' ', raw)
 
-    tokens = set(re.findall(r'[\w]+', raw))
+    tokens = set(_WORD_TOKENS_RE.findall(raw))
     return tuple(sorted(t for t in tokens if len(t) >= 1))
 
 

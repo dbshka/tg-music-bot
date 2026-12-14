@@ -121,6 +121,19 @@ async def render_menu(bot: Bot, chat_id: int, state: FSMContext):
     await state.update_data(menu_message_id=new_msg.message_id)
 
 
+def _safe_rmtree_edit_dir(folder_path: Optional[str]) -> None:
+    """Безопасно удаляет временную папку редактора тегов, проверяя принадлежность DOWNLOADS_DIR."""
+    if not folder_path:
+        return
+    try:
+        resolved = Path(folder_path).resolve()
+        downloads_root = DOWNLOADS_DIR.resolve()
+        if resolved != downloads_root and downloads_root in resolved.parents:
+            shutil.rmtree(resolved, ignore_errors=True)
+    except Exception:
+        pass
+
+
 async def _check_owner(callback: CallbackQuery, state: FSMContext) -> bool:
     """Проверяет, что действие выполняет владелец сессии редактирования."""
     data = await state.get_data()
@@ -149,8 +162,7 @@ async def handle_incoming_audio(message: Message, state: FSMContext, bot: Bot):
 
     # Очистим предыдущее состояние, если было
     prev_data = await state.get_data()
-    if prev_data.get("folder_path"):
-        shutil.rmtree(prev_data["folder_path"], ignore_errors=True)
+    _safe_rmtree_edit_dir(prev_data.get("folder_path"))
     await state.clear()
 
     status_msg = await message.reply("Загружаю аудиофайл...")
@@ -227,8 +239,7 @@ async def cb_start_edit_from_audio(callback: CallbackQuery, state: FSMContext, b
 
     # Очистим предыдущее состояние, если было
     prev_data = await state.get_data()
-    if prev_data.get("folder_path"):
-        shutil.rmtree(prev_data["folder_path"], ignore_errors=True)
+    _safe_rmtree_edit_dir(prev_data.get("folder_path"))
     await state.clear()
 
     status_msg = await callback.message.reply("Загружаю аудиофайл...")
@@ -352,9 +363,7 @@ async def cb_cancel(callback: CallbackQuery, state: FSMContext):
     if not await _check_owner(callback, state):
         return
     data = await state.get_data()
-    folder = data.get("folder_path")
-    if folder:
-        shutil.rmtree(folder, ignore_errors=True)
+    _safe_rmtree_edit_dir(data.get("folder_path"))
     await state.clear()
     await callback.message.edit_text("Редактирование отменено.")
     await callback.answer()
@@ -410,8 +419,7 @@ async def cb_save(callback: CallbackQuery, state: FSMContext, bot: Bot):
         logger.exception("Ошибка при сохранении тегов")
         await callback.message.edit_text("Возникла ошибка 22. Не удалось сохранить изменения.")
     finally:
-        if folder_path:
-            shutil.rmtree(folder_path, ignore_errors=True)
+        _safe_rmtree_edit_dir(folder_path)
         await state.clear()
 
 

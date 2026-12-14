@@ -13,9 +13,23 @@ from typing import Optional, Tuple, Dict, Any, Union
 import requests
 
 import config
+from config import get_sanitized_proxy_info
 from services.vless_proxy import get_proxy_for_source
 
 logger = logging.getLogger(__name__)
+
+_HTTP_SESSION: Optional[requests.Session] = None
+
+
+def _get_requests_session() -> requests.Session:
+    global _HTTP_SESSION
+    if _HTTP_SESSION is None:
+        sess = requests.Session()
+        adapter = requests.adapters.HTTPAdapter(pool_connections=4, pool_maxsize=8)
+        sess.mount("http://", adapter)
+        sess.mount("https://", adapter)
+        _HTTP_SESSION = sess
+    return _HTTP_SESSION
 
 
 def _sync_http_request(
@@ -24,15 +38,13 @@ def _sync_http_request(
     proxy: Optional[str] = None,
     timeout: Union[float, Tuple[float, float]] = 8.0
 ) -> requests.Response:
-    """Выполняет синхронный HTTP GET запрос с поддержкой SOCKS5 и HTTP прокси через requests."""
-    proxies = None
-    if proxy:
-        proxies = {"http": proxy, "https": proxy}
+    """Выполняет синхронный HTTP GET запрос с поддержкой SOCKS5/HTTP прокси и connection pooling."""
+    proxies = {"http": proxy, "https": proxy} if proxy else None
     req_headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
         **(headers or {})
     }
-    resp = requests.get(url, headers=req_headers, proxies=proxies, timeout=timeout)
+    resp = _get_requests_session().get(url, headers=req_headers, proxies=proxies, timeout=timeout)
     resp.raise_for_status()
     return resp
 
@@ -128,7 +140,7 @@ async def resolve_yandex_music_track(
             except Exception as e:
                 logger.warning(
                     "Ошибка запроса метаданных Яндекс Музыки через прокси %s (track_id=%s): %s. Пробуем напрямую...",
-                    proxy, track_id, e
+                    get_sanitized_proxy_info(proxy), track_id, e
                 )
                 last_error = e
 

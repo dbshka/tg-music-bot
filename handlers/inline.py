@@ -196,7 +196,8 @@ async def handle_inline_query(inline_query: InlineQuery):
                 m, s = divmod(int(track.duration), 60)
                 dur_str = f"{m}:{s:02d}"
 
-            save_inline_candidate(
+            await asyncio.to_thread(
+                save_inline_candidate,
                 cand_id=cand_id,
                 target=track.target,
                 title=track.title or "Unknown Track",
@@ -315,9 +316,11 @@ async def handle_inline_query(inline_query: InlineQuery):
 
                 # Сохраняем результаты в persistent search cache
                 if candidates_to_process:
-                    asyncio.create_task(
+                    _bg_search_task = asyncio.create_task(
                         save_persistent_search_results_async(query_text, candidates_to_process)
                     )
+                    _active_tasks.add(_bg_search_task)
+                    _bg_search_task.add_done_callback(_active_tasks.discard)
 
             for cand_data in candidates_to_process:
                 if len(results) >= 5:
@@ -338,7 +341,8 @@ async def handle_inline_query(inline_query: InlineQuery):
                 cand_id = uuid.uuid4().hex[:10]
                 resolved_thumb_url = _extract_https_thumbnail(cand_url, cand_data.get("thumbnail"))
 
-                save_inline_candidate(
+                await asyncio.to_thread(
+                    save_inline_candidate,
                     cand_id=cand_id,
                     target=cand_url,
                     title=title,
@@ -571,7 +575,7 @@ async def process_inline_download(
                 file_id = cached_file_id
                 logger.info("Persistent cache HIT\nsource_key=%s\nfile_id=%s", source_key, file_id)
                 # Асинхронно мигрируем запись в D1
-                asyncio.create_task(
+                _mig_task = asyncio.create_task(
                     save_persistent_track_async(
                         source_key=source_key,
                         source_type=source_type,
@@ -583,6 +587,8 @@ async def process_inline_download(
                         telegram_file_id=file_id
                     )
                 )
+                _active_tasks.add(_mig_task)
+                _mig_task.add_done_callback(_active_tasks.discard)
 
         # 4. Если в кэше найден file_id — пытаемся сразу применить через edit_message_media
         if file_id:

@@ -1,3 +1,4 @@
+import atexit
 import sqlite3
 import datetime
 import re
@@ -8,11 +9,19 @@ import asyncio
 import logging
 from collections import OrderedDict
 from pathlib import Path
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Sequence, Tuple
 from config import DB_PATH
 from services.identity import clean_unicode_text
 
 logger = logging.getLogger(__name__)
+
+_SPOTIFY_TRACK_RE = re.compile(r'track/([a-zA-Z0-9]+)')
+_APPLE_PATH_RE = re.compile(r'/(?:id|song|album)(?:/[^/\s?]+)*/(\d+)')
+_APPLE_ID_RE = re.compile(r'/id(\d+)')
+_APPLE_DIGITS_RE = re.compile(r'/(\d+)(?:[?]|$)')
+_YANDEX_TRACK_RE = re.compile(r'/track/(\d+)')
+_VK_AUDIO_RE = re.compile(r'audio(-?\d+)_(\d+)')
+_NON_WORD_RE = re.compile(r'[\W_]+')
 
 
 class LRUMemoryCache:
@@ -71,20 +80,74 @@ class LRUMemoryCache:
 # Глобальный L1 RAM кэш (потребляет < 1 МБ RAM на 1000 записей)
 _L1_CACHE = LRUMemoryCache(maxsize=1000, ttl_seconds=86400)
 
+# Потоколокальный пул соединений SQLite: исключает утечки FD и повторные PRAGMA на каждый запрос
+_db_local = threading.local()
+_db_conns_lock = threading.Lock()
+_db_open_conns: List[sqlite3.Connection] = []
+_db_generation = 0
+_inline_write_counter = 0
+
+
+def close_db_connections():
+    """Закрывает все открытые соединения SQLite во всех потоках (при остановке или смене БД)."""
+    global _db_generation
+    with _db_conns_lock:
+        _db_generation += 1
+        for conn in _db_open_conns:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        _db_open_conns.clear()
+    _db_local.conn = None
+    _db_local.db_path = None
+    _db_local.gen = -1
+
+
+atexit.register(close_db_connections)
+
 
 def get_db_connection() -> sqlite3.Connection:
-    """Создает соединение с SQLite, настроенное на WAL и повышенную производительность."""
-    conn = sqlite3.connect(DB_PATH, timeout=5.0)
+    """
+    Возвращает потоколокальное соединение с SQLite, настроенное на WAL и
+    экономичное потребление памяти (под Render Free 512 МБ RAM).
+    Автоматически переоткрывает соединение при смене DB_PATH или init_db().
+    """
+    target_path = str(DB_PATH)
+    conn = getattr(_db_local, "conn", None)
+    if (
+        conn is not None
+        and getattr(_db_local, "db_path", None) == target_path
+        and getattr(_db_local, "gen", -1) == _db_generation
+    ):
+        return conn
+
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    conn = sqlite3.connect(target_path, timeout=5.0, check_same_thread=False)
     conn.execute("PRAGMA journal_mode = WAL")
     conn.execute("PRAGMA synchronous = NORMAL")
     conn.execute("PRAGMA busy_timeout = 5000")
-    conn.execute("PRAGMA cache_size = -2000")
+    conn.execute("PRAGMA cache_size = -1000")
+    conn.execute("PRAGMA temp_store = MEMORY")
+    conn.execute("PRAGMA mmap_size = 0")
     conn.row_factory = sqlite3.Row
+
+    _db_local.conn = conn
+    _db_local.db_path = target_path
+    _db_local.gen = _db_generation
+    with _db_conns_lock:
+        _db_open_conns.append(conn)
     return conn
 
 
 def init_db():
     """Инициализирует таблицы базы данных SQLite, индексы, миграции и прогревает L1 RAM кэш."""
+    close_db_connections()
     try:
         Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
     except Exception:
@@ -153,6 +216,12 @@ def init_db():
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_users_downloads ON users(downloads_count DESC, tags_edited_count DESC)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_tracks_file_id ON tracks_cache(file_id)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_inline_cand_created ON inline_candidates(created_at)")
+        # Очистка устаревших inline-кандидатов (> 24 ч) для контроля размера SQLite
+        try:
+            cutoff = datetime.datetime.now() - datetime.timedelta(hours=24)
+            cursor.execute("DELETE FROM inline_candidates WHERE created_at < ?", (cutoff,))
+        except Exception:
+            pass
         conn.commit()
 
         # Прогрев L1 RAM кэша последними 200 записями
@@ -197,7 +266,7 @@ def normalize_cache_key(query: str) -> str:
 
             # Spotify track ID (регистрозависимый Base62!)
             elif "spotify.com" in netloc:
-                sp_match = re.search(r'track/([a-zA-Z0-9]+)', parsed.path)
+                sp_match = _SPOTIFY_TRACK_RE.search(parsed.path)
                 if sp_match:
                     return f"spotify:{sp_match.group(1)}"
 
@@ -206,19 +275,19 @@ def normalize_cache_key(query: str) -> str:
                 qs = urllib.parse.parse_qs(parsed.query)
                 if "i" in qs and qs["i"]:
                     return f"applemusic:{qs['i'][0]}"
-                m_path = re.search(r'/(?:id|song|album)(?:/[^/\s?]+)*/(\d+)', parsed.path)
+                m_path = _APPLE_PATH_RE.search(parsed.path)
                 if m_path:
                     return f"applemusic:{m_path.group(1)}"
-                m_id = re.search(r'/id(\d+)', parsed.path)
+                m_id = _APPLE_ID_RE.search(parsed.path)
                 if m_id:
                     return f"applemusic:{m_id.group(1)}"
-                m_digits = re.search(r'/(\d+)(?:[?]|$)', parsed.path)
+                m_digits = _APPLE_DIGITS_RE.search(parsed.path)
                 if m_digits:
                     return f"applemusic:{m_digits.group(1)}"
 
             # Yandex Music track ID
             elif "music.yandex." in netloc or "yandex." in netloc:
-                m_track = re.search(r'/track/(\d+)', parsed.path)
+                m_track = _YANDEX_TRACK_RE.search(parsed.path)
                 if m_track:
                     return f"yandex:{m_track.group(1)}"
                 qs = urllib.parse.parse_qs(parsed.query)
@@ -227,7 +296,7 @@ def normalize_cache_key(query: str) -> str:
 
             # VK Music audio ID
             elif "vk.com" in netloc or "vk.ru" in netloc:
-                m_vk = re.search(r'audio(-?\d+)_(\d+)', parsed.path + "?" + parsed.query)
+                m_vk = _VK_AUDIO_RE.search(parsed.path + "?" + parsed.query)
                 if m_vk:
                     return f"vk:{m_vk.group(1)}_{m_vk.group(2)}"
 
@@ -253,21 +322,8 @@ def build_variant_cache_key(base_key: str, variant: str = "original") -> str:
     return base_key
 
 
-def get_cached_track(query: str, variant: str = "original") -> Optional[Dict[str, Any]]:
-    """
-    Проверяет наличие аудиофайла в двухуровневом кэше:
-    L1 (RAM) -> мгновенный возврат (< 0.05 мс)
-    L2 (SQLite WAL) -> быстрый поиск по первичному ключу.
-    """
-    norm = normalize_cache_key(query)
-    key = build_variant_cache_key(norm, variant)
-
-    # L1: Проверка в оперативной памяти
-    mem_cached = _L1_CACHE.get(key)
-    if mem_cached:
-        return mem_cached
-
-    # L2: Проверка в SQLite
+def _get_cached_track_l2(key: str) -> Optional[Dict[str, Any]]:
+    """Прямой поиск по предварительно нормализованному ключу в L2 SQLite."""
     try:
         with get_db_connection() as conn:
             cursor = conn.cursor()
@@ -285,23 +341,37 @@ def get_cached_track(query: str, variant: str = "original") -> Optional[Dict[str
     return None
 
 
+def get_cached_track(query: str, variant: str = "original") -> Optional[Dict[str, Any]]:
+    """
+    Проверяет наличие аудиофайла в двухуровневом кэше:
+    L1 (RAM) -> мгновенный возврат (< 0.05 мс)
+    L2 (SQLite WAL) -> быстрый поиск по первичному ключу.
+    """
+    norm = normalize_cache_key(query)
+    key = build_variant_cache_key(norm, variant)
+
+    # L1: Проверка в оперативной памяти
+    mem_cached = _L1_CACHE.get(key)
+    if mem_cached:
+        return mem_cached
+
+    # L2: Проверка в SQLite
+    return _get_cached_track_l2(key)
+
+
 async def get_cached_track_async(query: str, variant: str = "original") -> Optional[Dict[str, Any]]:
-    """Асинхронная версия проверки кэша: L1 в RAM (синхронно), L2 в отдельном потоке."""
+    """Асинхронная версия проверки кэша: L1 в RAM (синхронно), L2 в отдельном потоке без повторной нормализации."""
     norm = normalize_cache_key(query)
     key = build_variant_cache_key(norm, variant)
     mem_cached = _L1_CACHE.get(key)
     if mem_cached:
         return mem_cached
-    return await asyncio.to_thread(get_cached_track, query, variant)
+    return await asyncio.to_thread(_get_cached_track_l2, key)
 
 
-def save_cached_track(query: str, file_id: str, title: str, artist: str, duration: int, variant: str = "original"):
-    """
-    Сохраняет Telegram file_id скачанного трека в L1 RAM и L2 SQLite.
-    Защита от кэширования single-word non-authoritative запросов (например 'creep').
-    """
+def _prepare_cache_row(query: str, file_id: str, title: str, artist: str, duration: int, variant: str = "original") -> Optional[Tuple[str, Dict[str, Any]]]:
     norm_key = normalize_cache_key(query)
-    is_url = norm_key.startswith(("http://", "https://", "youtube:", "spotify:", "applemusic:"))
+    is_url = norm_key.startswith(("http://", "https://", "youtube:", "spotify:", "applemusic:", "yandex:", "vk:", "soundcloud:"))
 
     # Запрет загрязнения кэша неоднозначными однословными запросами без артиста
     if not is_url and "-" not in norm_key and len(norm_key.split()) <= 1:
@@ -309,10 +379,9 @@ def save_cached_track(query: str, file_id: str, title: str, artist: str, duratio
             canonical_q = f"{artist} - {title}"
             norm_key = normalize_cache_key(canonical_q)
         else:
-            return
+            return None
 
     key = build_variant_cache_key(norm_key, variant)
-    now = datetime.datetime.now()
     item = {
         "file_id": file_id,
         "title": title,
@@ -320,6 +389,19 @@ def save_cached_track(query: str, file_id: str, title: str, artist: str, duratio
         "duration": duration,
         "variant": variant
     }
+    return key, item
+
+
+def save_cached_track(query: str, file_id: str, title: str, artist: str, duration: int, variant: str = "original"):
+    """
+    Сохраняет Telegram file_id скачанного трека в L1 RAM и L2 SQLite.
+    Защита от кэширования single-word non-authoritative запросов (например 'creep').
+    """
+    prepared = _prepare_cache_row(query, file_id, title, artist, duration, variant)
+    if not prepared:
+        return
+    key, item = prepared
+    now = datetime.datetime.now()
     _L1_CACHE.set(key, item)
 
     try:
@@ -334,9 +416,44 @@ def save_cached_track(query: str, file_id: str, title: str, artist: str, duratio
         pass
 
 
+def save_cached_tracks_batch(entries: Sequence[Tuple[str, str, str, str, int, str]]):
+    """Сохраняет пачку ключей кэша в L1 RAM и в одной транзакции SQLite."""
+    rows = []
+    now = datetime.datetime.now()
+    seen_keys = set()
+    for query, file_id, title, artist, duration, variant in entries:
+        prepared = _prepare_cache_row(query, file_id, title, artist, duration, variant)
+        if not prepared:
+            continue
+        key, item = prepared
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        _L1_CACHE.set(key, item)
+        rows.append((key, file_id, title, artist, duration, now, variant))
+
+    if not rows:
+        return
+
+    try:
+        with get_db_connection() as conn:
+            conn.executemany("""
+                INSERT OR REPLACE INTO tracks_cache (query_key, file_id, title, artist, duration, created_at, variant)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+            """, rows)
+            conn.commit()
+    except Exception:
+        pass
+
+
 async def save_cached_track_async(query: str, file_id: str, title: str, artist: str, duration: int, variant: str = "original"):
     """Асинхронное сохранение трека в кэш без блокировки event loop."""
     await asyncio.to_thread(save_cached_track, query, file_id, title, artist, duration, variant)
+
+
+async def save_cached_tracks_batch_async(entries: Sequence[Tuple[str, str, str, str, int, str]]):
+    """Асинхронное пакетное сохранение нескольких ключей кэша одной транзакцией."""
+    await asyncio.to_thread(save_cached_tracks_batch, entries)
 
 
 def delete_cached_track(query: str, variant: str = "original"):
@@ -383,16 +500,14 @@ def search_cached_tracks(query: str, limit: int = 5) -> List[Dict[str, Any]]:
     Поиск треков в кэше по частичному совпадению названия или исполнителя.
     Используется для быстрого ответа в Telegram Inline Mode.
     """
-    clean_q = re.sub(r'[\W_]+', ' ', query.lower()).strip()
+    clean_q = _NON_WORD_RE.sub(' ', query.lower()).strip()
     if not clean_q:
         return []
     words = clean_q.split()
-    like_patterns = [f"%{w}%" for w in words]
-
-    # Все слова должны встречаться в title, artist или query_key
     conditions = []
-    params = []
-    for pat in like_patterns:
+    params: List[Any] = []
+    for w in words:
+        pat = f"%{w}%"
         conditions.append("(LOWER(title) LIKE ? OR LOWER(artist) LIKE ? OR LOWER(query_key) LIKE ?)")
         params.extend([pat, pat, pat])
 
@@ -403,12 +518,14 @@ def search_cached_tracks(query: str, limit: int = 5) -> List[Dict[str, Any]]:
         with get_db_connection() as conn:
             cursor = conn.cursor()
             cursor.execute(
-                f"SELECT file_id, title, artist, duration, query_key FROM tracks_cache WHERE {where_clause} ORDER BY created_at DESC LIMIT ?",
+                f"SELECT file_id, title, artist, duration, variant, query_key "
+                f"FROM tracks_cache WHERE ({where_clause}) AND variant = 'original' "
+                f"ORDER BY created_at DESC LIMIT ?",
                 tuple(params)
             )
-            rows = cursor.fetchall()
-            return [dict(r) for r in rows]
-    except Exception:
+            return [dict(r) for r in cursor.fetchall()]
+    except Exception as e:
+        logger.warning("Ошибка поиска в tracks_cache: %s", e)
         return []
 
 
@@ -665,13 +782,19 @@ def save_inline_candidate(
         "thumbnail_url": thumbnail_url,
     }
     _INLINE_MEM_CACHE.set(cand_id, data)
+    global _inline_write_counter
     try:
+        now = datetime.datetime.now()
         with get_db_connection() as conn:
             cursor = conn.cursor()
             cursor.execute("""
                 INSERT OR REPLACE INTO inline_candidates (id, target, title, artist, album, duration, thumbnail_url, created_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """, (cand_id, target, title, artist, album, duration, thumbnail_url, datetime.datetime.now()))
+            """, (cand_id, target, title, artist, album, duration, thumbnail_url, now))
+            _inline_write_counter += 1
+            if _inline_write_counter % 100 == 0:
+                cutoff = now - datetime.timedelta(hours=24)
+                cursor.execute("DELETE FROM inline_candidates WHERE created_at < ?", (cutoff,))
             conn.commit()
     except Exception as e:
         logger.warning("Не удалось сохранить inline-кандидата в SQLite: %s", e)
@@ -718,31 +841,3 @@ async def get_inline_candidate_async(cand_id: str) -> Optional[Dict[str, Any]]:
     if cached:
         return cached
     return await asyncio.to_thread(get_inline_candidate, cand_id)
-
-
-def search_cached_tracks(query: str, limit: int = 5) -> List[Dict[str, Any]]:
-    """Поиск по названию или артисту в кэше базы данных tracks_cache."""
-    q = query.strip().lower()
-    if not q:
-        return []
-    try:
-        with get_db_connection() as conn:
-            cursor = conn.cursor()
-            cursor.execute("""
-                SELECT file_id, title, artist, duration, variant, query_key
-                FROM tracks_cache
-                WHERE (lower(title) LIKE ? OR lower(artist) LIKE ? OR lower(query_key) LIKE ?)
-                  AND variant = 'original'
-                ORDER BY created_at DESC
-                LIMIT ?
-            """, (f"%{q}%", f"%{q}%", f"%{q}%", limit))
-            rows = cursor.fetchall()
-            return [dict(r) for r in rows]
-    except Exception as e:
-        logger.warning("Ошибка поиска в tracks_cache: %s", e)
-        return []
-
-
-async def search_cached_tracks_async(query: str, limit: int = 5) -> List[Dict[str, Any]]:
-    """Асинхронный поиск в tracks_cache."""
-    return await asyncio.to_thread(search_cached_tracks, query, limit)
