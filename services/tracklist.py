@@ -194,15 +194,8 @@ def render_tracklist_page(
             InlineKeyboardButton(text="➡️", callback_data=f"tl:n:{sid}:{next_page}"),
         ])
 
-    # Действия в зависимости от типа списка
-    if session.kind == "artist":
-        rows.append([
-            InlineKeyboardButton(
-                text="🔎 Искать как название трека",
-                callback_data=f"tl:t:{sid}",
-            )
-        ])
-    else:
+    # Действия для альбомов и плейлистов (для списка треков исполнителя дополнительных кнопок нет)
+    if session.kind != "artist":
         max_batch = config.MAX_BATCH_TRACKS
         action_row = [
             InlineKeyboardButton(text="📥 Скачать страницу", callback_data=f"tl:bp:{sid}:{page}")

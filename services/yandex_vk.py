@@ -4,9 +4,11 @@ Resolves metadata, cover art, and search queries via Russian proxy route.
 The resolved track is then searched and downloaded from YouTube via Foreign proxy route.
 """
 import asyncio
+import html
 import logging
 import os
 import re
+import threading
 import urllib.parse
 from typing import Optional, Tuple, Dict, Any, Union
 
@@ -18,18 +20,28 @@ from services.vless_proxy import get_proxy_for_source
 
 logger = logging.getLogger(__name__)
 
-_HTTP_SESSION: Optional[requests.Session] = None
+_thread_local = threading.local()
 
 
 def _get_requests_session() -> requests.Session:
-    global _HTTP_SESSION
-    if _HTTP_SESSION is None:
+    """Потоколокальная requests.Session для безопасного connection pooling из asyncio.to_thread."""
+    sess = getattr(_thread_local, "session", None)
+    if sess is None:
         sess = requests.Session()
         adapter = requests.adapters.HTTPAdapter(pool_connections=4, pool_maxsize=8)
         sess.mount("http://", adapter)
         sess.mount("https://", adapter)
-        _HTTP_SESSION = sess
-    return _HTTP_SESSION
+        _thread_local.session = sess
+    return sess
+
+
+def _normalize_requests_proxy(proxy: Optional[str]) -> Optional[str]:
+    """Переводит socks5:// в socks5h://, чтобы DNS резолвился на удалённом прокси, а не локально."""
+    if not proxy:
+        return None
+    if proxy.startswith("socks5://"):
+        return "socks5h://" + proxy[len("socks5://"):]
+    return proxy
 
 
 def _sync_http_request(
@@ -39,12 +51,15 @@ def _sync_http_request(
     timeout: Union[float, Tuple[float, float]] = 8.0
 ) -> requests.Response:
     """Выполняет синхронный HTTP GET запрос с поддержкой SOCKS5/HTTP прокси и connection pooling."""
-    proxies = {"http": proxy, "https": proxy} if proxy else None
+    eff_proxy = _normalize_requests_proxy(proxy)
+    proxies = {"http": eff_proxy, "https": eff_proxy} if eff_proxy else None
     req_headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
         **(headers or {})
     }
-    resp = _get_requests_session().get(url, headers=req_headers, proxies=proxies, timeout=timeout)
+    sess = _get_requests_session()
+    sess.cookies.clear()
+    resp = sess.get(url, headers=req_headers, proxies=proxies, timeout=timeout)
     resp.raise_for_status()
     return resp
 
@@ -135,7 +150,7 @@ async def resolve_yandex_music_track(
         # 1. Запрос через прокси (если настроен)
         if proxy:
             try:
-                resp_meta = _sync_http_request(meta_url, headers=headers, proxy=proxy, timeout=(3.0, 4.0))
+                resp_meta = _sync_http_request(meta_url, headers=headers, proxy=proxy, timeout=(4.5, 5.5))
                 meta_json = resp_meta.json()
             except Exception as e:
                 logger.warning(
@@ -147,7 +162,7 @@ async def resolve_yandex_music_track(
         # 2. Прямой запрос без прокси (если прокси не задан или через прокси произошла ошибка)
         if not meta_json:
             try:
-                resp_meta = _sync_http_request(meta_url, headers=headers, proxy=None, timeout=(3.0, 4.0))
+                resp_meta = _sync_http_request(meta_url, headers=headers, proxy=None, timeout=(3.5, 4.5))
                 meta_json = resp_meta.json()
             except Exception as e:
                 logger.warning("Ошибка прямого запроса метаданных Яндекс Музыки (track_id=%s): %s", track_id, e)
@@ -158,48 +173,67 @@ async def resolve_yandex_music_track(
             logger.info("Попытка извлечения метаданных Яндекс Музыки из OpenGraph HTML (track_id=%s)...", track_id)
             html_url = normalize_yandex_url(url) or url
             html_headers = {
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+                "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
             }
-            html_resp = None
-            try:
-                html_resp = _sync_http_request(html_url, headers=html_headers, proxy=None, timeout=(3.0, 4.0))
-            except Exception:
-                if proxy:
-                    try:
-                        html_resp = _sync_http_request(html_url, headers=html_headers, proxy=proxy, timeout=(3.0, 4.0))
-                    except Exception as e2:
-                        last_error = e2
 
-            if html_resp and html_resp.status_code == 200:
-                html_text = html_resp.text
-                m_title = re.search(r'<meta [^>]*property=["\']og:title["\'][^>]*content=["\']([^"\']+)["\']', html_text)
-                m_desc = re.search(r'<meta [^>]*property=["\']og:description["\'][^>]*content=["\']([^"\']+)["\']', html_text)
-                m_img = re.search(r'<meta [^>]*property=["\']og:image["\'][^>]*content=["\']([^"\']+)["\']', html_text)
+            def _extract_og_meta(page_html: str) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+                def _find_meta(prop: str) -> Optional[str]:
+                    m = re.search(
+                        rf'<meta [^>]*property=["\']{re.escape(prop)}["\'][^>]*content=["\']([^"\']+)["\']',
+                        page_html,
+                        flags=re.IGNORECASE,
+                    )
+                    if not m:
+                        m = re.search(
+                            rf'<meta [^>]*content=["\']([^"\']+)["\'][^>]*property=["\']{re.escape(prop)}["\']',
+                            page_html,
+                            flags=re.IGNORECASE,
+                        )
+                    return html.unescape(m.group(1)).strip() if m else None
 
-                og_title = m_title.group(1).strip() if m_title else None
-                og_artist = None
-                if m_desc:
-                    desc_text = m_desc.group(1)
-                    parts = [p.strip() for p in desc_text.split("•") if p.strip()]
+                og_t = _find_meta("og:title")
+                og_d = _find_meta("og:description")
+                og_i = _find_meta("og:image")
+                og_a = None
+                if og_d:
+                    parts = [p.strip() for p in og_d.split("•") if p.strip()]
                     if parts:
-                        og_artist = parts[0]
+                        og_a = parts[0]
+                return og_t, og_a, og_i
 
-                if og_title:
-                    og_thumb = m_img.group(1).strip() if m_img else None
-                    eff_artist = og_artist or "Unknown Artist"
-                    search_query = f"{eff_artist} - {og_title}" if (eff_artist and eff_artist.lower() not in og_title.lower()) else og_title
-                    return {
-                        "platform": "Yandex Music",
-                        "target": f"ytsearch5:{search_query}",
-                        "is_search": True,
-                        "title": og_title,
-                        "artist": eff_artist,
-                        "album": None,
-                        "album_id": album_id,
-                        "thumbnail_url": og_thumb,
-                        "duration": None,
-                        "track_id": track_id
-                    }
+            # Пробуем сначала через российский прокси (если задан), затем напрямую.
+            # Важно: при HTTP 200 со страницей SmartCaptcha (без og:title) переходим к следующей попытке!
+            html_attempts = ([proxy, None] if proxy else [None])
+            for html_proxy in html_attempts:
+                try:
+                    html_resp = _sync_http_request(
+                        html_url,
+                        headers=html_headers,
+                        proxy=html_proxy,
+                        timeout=(4.5, 5.5) if html_proxy else (3.5, 4.5),
+                    )
+                except Exception as e2:
+                    last_error = e2
+                    continue
+
+                if html_resp and html_resp.status_code == 200:
+                    og_title, og_artist, og_thumb = _extract_og_meta(html_resp.text)
+                    if og_title:
+                        eff_artist = og_artist or "Unknown Artist"
+                        search_query = f"{eff_artist} - {og_title}" if (eff_artist and eff_artist.lower() not in og_title.lower()) else og_title
+                        return {
+                            "platform": "Yandex Music",
+                            "target": f"ytsearch5:{search_query}",
+                            "is_search": True,
+                            "title": og_title,
+                            "artist": eff_artist,
+                            "album": None,
+                            "album_id": album_id,
+                            "thumbnail_url": og_thumb,
+                            "duration": None,
+                            "track_id": track_id
+                        }
 
             raise ValueError("Возникла ошибка 33. Попробуйте ещё раз позже.")
 

@@ -452,7 +452,7 @@ def format_download_error(e: Exception, track_info: Optional[ExtractedTrack] = N
         return "Возникла ошибка 4. Попробуйте другой трек."
     if any(k in err_lower for k in ("not available in your country", "uploader has not made this video available", "geo-restricted", "georestricted", "blocked in your country")):
         return "Возникла ошибка 5. Попробуйте другой источник."
-    if isinstance(e, TelegramRetryAfter) or any(k in err_lower for k in ("confirm you're not a bot", "automated queries", "too many requests", "http error 429", "bot-check", "bot check")):
+    if isinstance(e, TelegramRetryAfter) or any(k in err_lower for k in ("confirm you're not a bot", "confirm you’re not a bot", "sign in to confirm", "automated queries", "too many requests", "http error 429", "bot-check", "bot check")):
         return "Возникла ошибка 6. Попробуйте ещё раз через некоторое время."
     if any(k in err_lower for k in ("format is not available", "requested format", "no audio stream", "format not available")):
         return "Возникла ошибка 7. Попробуйте другой трек или отправьте название текстом."

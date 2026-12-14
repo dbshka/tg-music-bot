@@ -28,6 +28,7 @@ BLOCKED_NETWORKS = (
 _SHORT_DOMAINS = (
     "ya.cc", "clck.ru", "vk.cc", "t.co", "goo.gl",
     "bit.ly", "spotify.link", "band.link", "tinyurl.com",
+    "on.soundcloud.com", "snd.sc",
 )
 _DNS_SAFETY_CACHE: OrderedDict[Tuple[str, int], Tuple[bool, str, float]] = OrderedDict()
 _DNS_SAFETY_TTL = 60.0
@@ -179,30 +180,29 @@ async def safe_unshorten_url(url: str, session: aiohttp.ClientSession, max_redir
         if not _is_short_domain(parsed.hostname or parsed.netloc):
             return current_url
 
+        next_url = None
         try:
             async with session.head(current_url, headers=headers, allow_redirects=False, timeout=aiohttp.ClientTimeout(total=4)) as resp:
                 if resp.status in (301, 302, 303, 307, 308):
                     loc = resp.headers.get("Location")
-                    if not loc:
-                        break
-                    next_url = urllib.parse.urljoin(current_url, loc)
-                    current_url = next_url
-                    continue
-                else:
-                    break
+                    if loc:
+                        next_url = urllib.parse.urljoin(current_url, loc)
         except Exception:
+            next_url = None
+
+        if not next_url:
             try:
                 async with session.get(current_url, headers=headers, allow_redirects=False, timeout=aiohttp.ClientTimeout(total=4)) as resp:
                     if resp.status in (301, 302, 303, 307, 308):
                         loc = resp.headers.get("Location")
-                        if not loc:
-                            break
-                        next_url = urllib.parse.urljoin(current_url, loc)
-                        current_url = next_url
-                        continue
-                    else:
-                        break
+                        if loc:
+                            next_url = urllib.parse.urljoin(current_url, loc)
             except Exception:
                 break
+
+        if next_url and next_url != current_url:
+            current_url = next_url
+            continue
+        break
 
     return current_url

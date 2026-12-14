@@ -2390,10 +2390,15 @@ def _sync_download(
             try:
                 info = _execute_extraction(ydl_opts_retry)
             except Exception as retry_err:
-                if any(k in str(retry_err).lower() for k in ["403", "forbidden", "format", "unavailable"]):
-                    print(f"[DOWNLOADER] Ошибка 403 при чистом запуске прямой ссылки. Пробуем альтернативный аудиопоток...", flush=True)
+                if any(k in str(retry_err).lower() for k in ["403", "forbidden", "format", "unavailable", "sign in", "bot"]):
+                    print(f"[DOWNLOADER] Ошибка 403/доступа при чистом запуске прямой ссылки. Пробуем альтернативные клиенты YouTube (android_vr/tv_embedded)...", flush=True)
                     ydl_opts_alt = dict(ydl_opts_retry)
-                    ydl_opts_alt["format"] = "ba[format_id!*=140][format_id!*=251]/ba[ext=m4a]/ba"
+                    ydl_opts_alt["extractor_args"] = {
+                        "youtube": {
+                            "player_client": ["android_vr", "tv_embedded", "web_embedded"]
+                        }
+                    }
+                    ydl_opts_alt["format"] = "ba[ext=m4a]/ba"
                     try:
                         info = _execute_extraction(ydl_opts_alt)
                     except Exception as alt_err:

@@ -202,7 +202,7 @@ def test_tracklist_pagination_and_callback_data_size():
     text_p0, kb_p0 = tracklist_svc.render_tracklist_page(sess_artist, page=0)
     assert "1–10 из 25" in text_p0
     assert "1 / 3" in str(kb_p0)
-    assert any("Искать как название трека" in b.text for row in kb_p0.inline_keyboard for b in row)
+    assert not any("Искать как название трека" in b.text for row in kb_p0.inline_keyboard for b in row)
 
     text_p1, kb_p1 = tracklist_svc.render_tracklist_page(sess_artist, page=1)
     assert "11–20 из 25" in text_p1
@@ -780,3 +780,128 @@ async def test_batch_stop_flushes_ready_partial_group_and_cleans_up(tmp_path):
         browse_handler.BATCH_INTER_TRACK_DELAY = orig_delay
         db.close_db_connections()
         db.DB_PATH = orig_db
+
+
+# ==============================================================================
+# 8. Regression tests: Error 11 (YT Music / on.soundcloud.com) & Error 33 (Yandex)
+# ==============================================================================
+
+@pytest.mark.asyncio
+async def test_safe_unshorten_url_handles_on_soundcloud_head_405_fallback_to_get():
+    """on.soundcloud.com must be recognized as a short domain and fall back to GET when HEAD returns 405."""
+    from services.security import safe_unshorten_url, _is_short_domain
+
+    assert _is_short_domain("on.soundcloud.com") is True
+    assert _is_short_domain("snd.sc") is True
+
+    class _FakeResp:
+        def __init__(self, status, location=None):
+            self.status = status
+            self.headers = {"Location": location} if location else {}
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    fake_session = MagicMock()
+    fake_session.head = MagicMock(return_value=_FakeResp(405))
+    fake_session.get = MagicMock(
+        return_value=_FakeResp(302, "https://soundcloud.com/artist-name/real-track-slug?si=abc")
+    )
+
+    with patch("services.security.is_safe_url_async", new_callable=AsyncMock, return_value=(True, "")):
+        resolved = await safe_unshorten_url("https://on.soundcloud.com/WGbyCyAHP6pBeL98z5", fake_session)
+
+    assert resolved == "https://soundcloud.com/artist-name/real-track-slug?si=abc"
+    fake_session.head.assert_called_once()
+    fake_session.get.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_yandex_music_socks5h_and_html_proxy_fallback_on_captcha():
+    """Yandex resolver converts socks5:// -> socks5h:// and tries RU proxy HTML when direct returns SmartCaptcha."""
+    from services import yandex_vk
+
+    assert yandex_vk._normalize_requests_proxy("socks5://127.0.0.1:10809") == "socks5h://127.0.0.1:10809"
+    assert yandex_vk._normalize_requests_proxy("http://1.2.3.4:8080") == "http://1.2.3.4:8080"
+
+    urls = [
+        "https://music.yandex.ru/album/18410907/track/92080544?utm_medium=copy_link&ref_id=f7475102-ad72-4b9d-91c8-4cc02cdabdeb",
+        "https://music.yandex.ru/album/42930506/track/153337898?ref_id=59e90c68-5f4d-4c99-8dde-200a4b4ab8a3",
+    ]
+    assert yandex_vk.normalize_yandex_url(urls[0]) == "https://music.yandex.ru/album/18410907/track/92080544"
+    assert yandex_vk.normalize_yandex_url(urls[1]) == "https://music.yandex.ru/album/42930506/track/153337898"
+
+    calls = []
+
+    def fake_sync_http(url, headers=None, proxy=None, timeout=8.0):
+        calls.append((url, proxy))
+        # Simulate JSON API failing (403/timeout) both via proxy and direct
+        if "api.music.yandex.net" in url:
+            raise RuntimeError("403 Forbidden")
+        # HTML via RU proxy returns valid OpenGraph metadata
+        if proxy == "socks5://127.0.0.1:10809":
+            return SimpleNamespace(
+                status_code=200,
+                text='<meta content="shadowfiend" property="og:title"/><meta property="og:description" content="shadowraze • Трек • 2020"/>',
+            )
+        # Direct HTML returns HTTP 200 SmartCaptcha (no og:title)
+        return SimpleNamespace(status_code=200, text="<html><title>SmartCaptcha</title></html>")
+
+    with patch.object(yandex_vk, "get_proxy_for_source", return_value="socks5://127.0.0.1:10809"), \
+         patch.object(yandex_vk, "_sync_http_request", side_effect=fake_sync_http):
+        res = await yandex_vk.resolve_yandex_music_track(urls[0])
+
+    assert res["platform"] == "Yandex Music"
+    assert res["artist"] == "shadowraze"
+    assert res["title"] == "shadowfiend"
+    assert res["track_id"] == "92080544"
+    # Verify HTML fallback tried RU proxy first
+    html_calls = [c for c in calls if "music.yandex.ru/album/" in c[0]]
+    assert html_calls[0][1] == "socks5://127.0.0.1:10809"
+
+
+def test_youtube_403_retry_switches_to_alternative_player_clients(tmp_path):
+    """When YouTube direct URL hits HTTP 403 twice, 3rd retry must switch player_client to android_vr/tv_embedded."""
+    from services import downloader as dl_mod
+
+    seen_opts = []
+
+    class FakeYDL:
+        def __init__(self, opts):
+            self.opts = dict(opts)
+            seen_opts.append(self.opts)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def extract_info(self, url, download=True):
+            if len(seen_opts) <= 2:
+                raise Exception("ERROR: unable to download video data: HTTP Error 403: Forbidden")
+            # 3rd attempt succeeds and writes an m4a file
+            out_file = tmp_path / "ok.m4a"
+            out_file.write_bytes(b"\x00" * 2048)
+            return {"title": "Test Track", "uploader": "Test Artist", "duration": 180}
+
+    with patch("yt_dlp.YoutubeDL", side_effect=FakeYDL), \
+         patch.object(dl_mod, "get_current_youtube_proxy", return_value=None), \
+         patch.object(dl_mod, "get_cookies_info", return_value={"active": True, "path": str(tmp_path / "c.txt")}), \
+         patch.object(dl_mod, "_apply_custom_metadata"), \
+         patch("mutagen.File", return_value=SimpleNamespace(info=SimpleNamespace(length=180, sample_rate=44100))):
+        audio = dl_mod._sync_download(
+            query_or_url="https://www.youtube.com/watch?v=37FNrBMxU2M",
+            output_dir=tmp_path,
+        )
+
+    assert len(seen_opts) == 3
+    assert "cookiefile" in seen_opts[0]
+    assert "cookiefile" not in seen_opts[1]
+    assert seen_opts[2].get("extractor_args", {}).get("youtube", {}).get("player_client") == [
+        "android_vr", "tv_embedded", "web_embedded"
+    ]
+    assert audio.file_path.exists()
