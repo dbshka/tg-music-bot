@@ -20,9 +20,12 @@ import yt_dlp
 
 logger = logging.getLogger(__name__)
 
-# Глобальный семафор ограничения одновременных загрузок для предотвращения OOM на ограниченных ресурсах (Render 512MB)
+from services.scheduler import DownloadScheduler, HIGH_PRIORITY, LOW_PRIORITY
+
+# Глобальный приоритетный планировщик загрузок (HIGH для одиночных, LOW для пакетных) для защиты от OOM (Render 512MB)
 MAX_CONCURRENT_DOWNLOADS = int(os.getenv("MAX_CONCURRENT_DOWNLOADS", "1"))
-DOWNLOAD_SEMAPHORE = asyncio.Semaphore(MAX_CONCURRENT_DOWNLOADS)
+DOWNLOAD_SCHEDULER = DownloadScheduler(MAX_CONCURRENT_DOWNLOADS)
+DOWNLOAD_SEMAPHORE = DOWNLOAD_SCHEDULER
 
 
 # Лимиты времени на жизненный цикл кандидата и общий бюджет экстракции

@@ -481,6 +481,25 @@ D1_INIT_STATEMENTS = [
     {
         "sql": "CREATE INDEX IF NOT EXISTS idx_search_cache_expires ON search_cache(expires_at);",
         "params": []
+    },
+    {
+        "sql": """
+        CREATE TABLE IF NOT EXISTS app_meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+        """,
+        "params": []
+    },
+    {
+        "sql": """
+        CREATE TABLE IF NOT EXISTS bot_users (
+            user_id INTEGER PRIMARY KEY,
+            chat_id INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+        """,
+        "params": []
     }
 ]
 
@@ -919,3 +938,94 @@ async def migrate_local_sqlite_to_d1(client: Optional[D1Client] = None) -> int:
 
     logger.info("Migrated %d records from local SQLite to Cloudflare D1", migrated_count)
     return migrated_count
+
+
+# ============================================================================
+# 7. PERSISTENT APP_META & USER CHAT_ID SYNC (Cloudflare D1)
+# ============================================================================
+
+_D1_SYNCED_USERS = LRUMemoryCache(maxsize=2000, ttl_seconds=86400)
+
+
+async def get_persistent_meta_async(key: str, client: Optional[D1Client] = None) -> Optional[str]:
+    """Читает служебное значение из app_meta в Cloudflare D1 (если D1 настроен)."""
+    c = client or get_d1_client()
+    if not c.is_configured:
+        return None
+    await ensure_d1_schema_initialized(c)
+    rows = await c.execute_query("SELECT value FROM app_meta WHERE key = ? LIMIT 1", [key])
+    if rows and len(rows) > 0:
+        val = rows[0].get("value")
+        return str(val) if val is not None else None
+    return None
+
+
+async def set_persistent_meta_async(key: str, value: str, client: Optional[D1Client] = None) -> bool:
+    """Сохраняет служебное значение в app_meta в Cloudflare D1."""
+    c = client or get_d1_client()
+    if not c.is_configured:
+        return False
+    await ensure_d1_schema_initialized(c)
+    res = await c.execute_query(
+        "INSERT INTO app_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        [key, str(value)],
+    )
+    return res is not None
+
+
+async def sync_persistent_user_async(
+    user_id: int,
+    chat_id: Optional[int] = None,
+    client: Optional[D1Client] = None,
+) -> bool:
+    """
+    Синхронизирует (user_id, chat_id) в Cloudflare D1 (с L1-троттлингом раз в 24ч),
+    чтобы список пользователей переживал пересборку контейнера на Render Free.
+    """
+    if not user_id:
+        return False
+    eff_chat_id = int(chat_id if chat_id is not None else user_id)
+    cache_key = f"{user_id}:{eff_chat_id}"
+    if _D1_SYNCED_USERS.get(cache_key) is not None:
+        return True
+
+    c = client or get_d1_client()
+    if not c.is_configured:
+        return False
+
+    await ensure_d1_schema_initialized(c)
+    now_ts = int(time.time())
+    res = await c.execute_query(
+        """
+        INSERT INTO bot_users (user_id, chat_id, updated_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT(user_id) DO UPDATE SET
+            chat_id=excluded.chat_id,
+            updated_at=excluded.updated_at
+        """,
+        [int(user_id), eff_chat_id, now_ts],
+    )
+    if res is not None:
+        _D1_SYNCED_USERS.set(cache_key, {"ok": True})
+        return True
+    return False
+
+
+async def get_all_persistent_chat_ids_async(client: Optional[D1Client] = None) -> List[int]:
+    """Возвращает список всех chat_id из таблицы bot_users в Cloudflare D1."""
+    c = client or get_d1_client()
+    if not c.is_configured:
+        return []
+    await ensure_d1_schema_initialized(c)
+    rows = await c.execute_query("SELECT DISTINCT chat_id FROM bot_users", [])
+    if not rows:
+        return []
+    result: List[int] = []
+    for r in rows:
+        cid = r.get("chat_id")
+        if cid is not None:
+            try:
+                result.append(int(cid))
+            except (TypeError, ValueError):
+                pass
+    return result

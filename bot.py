@@ -23,10 +23,12 @@ from config import (
     get_cookies_info,
     get_sanitized_proxy_info,
 )
+from services.changelog import announce_update_if_needed
 from services.database import init_db, close_db_connections
 from services.http_client import close_shared_session
 from services.vless_proxy import start_vless_proxy, stop_vless_proxy
 from handlers.admin import router as admin_router
+from handlers.browse import router as browse_router
 from handlers.music import router as music_router
 from handlers.tag_editor import router as tag_editor_router
 from handlers.inline import router as inline_router
@@ -111,11 +113,12 @@ async def main():
     # Инициализация базы данных SQLite
     init_db()
 
-    # Регистрация обработчиков (admin_router, tag_editor_router, inline_router, donate_router перед music_router)
+    # Регистрация обработчиков (admin_router, tag_editor_router, inline_router, donate_router, browse_router перед music_router)
     dp.include_router(admin_router)
     dp.include_router(tag_editor_router)
     dp.include_router(inline_router)
     dp.include_router(donate_router)
+    dp.include_router(browse_router)
     dp.include_router(music_router)
 
     logger.info(f"Бот запускается (v{BOT_VERSION})...")
@@ -190,6 +193,8 @@ async def main():
                 bot.set_my_commands([
                     BotCommand(command="start", description="Главное меню"),
                     BotCommand(command="search", description="Поиск трека"),
+                    BotCommand(command="history", description="История треков"),
+                    BotCommand(command="whatsnew", description="Что нового"),
                     BotCommand(command="donate", description="Поддержать проект"),
                     BotCommand(command="cancel", description="Отменить действие"),
                     BotCommand(command="help", description="Как пользоваться"),
@@ -203,7 +208,16 @@ async def main():
         except Exception as e:
             logger.debug("Не удалось обновить меню команд и описание: %s", e)
 
-        await dp.start_polling(bot)
+        announce_task = asyncio.create_task(announce_update_if_needed(bot, delay_sec=2.0))
+        try:
+            await dp.start_polling(bot)
+        finally:
+            if not announce_task.done():
+                announce_task.cancel()
+                try:
+                    await announce_task
+                except (asyncio.CancelledError, Exception):
+                    pass
 
     except TelegramNetworkError as e:
         logger.error(

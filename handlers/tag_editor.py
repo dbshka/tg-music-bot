@@ -54,14 +54,16 @@ def get_menu_keyboard() -> InlineKeyboardMarkup:
     )
 
 
-def get_audio_edit_keyboard(owner_user_id: Optional[int] = None) -> InlineKeyboardMarkup:
-    """Кнопка 'Изменить теги' под отправленным аудиофайлом, привязанная к владельцу."""
+def get_audio_edit_keyboard(
+    owner_user_id: Optional[int] = None,
+    lyrics_key: Optional[str] = None,
+) -> InlineKeyboardMarkup:
+    """Кнопки под отправленным аудиофайлом: 'Изменить теги' и опционально '📝 Текст' (<= 64 байт)."""
     cb_data = f"audio:edit:{owner_user_id}" if owner_user_id else "audio:edit"
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(text="Изменить теги", callback_data=cb_data)]
-        ]
-    )
+    row = [InlineKeyboardButton(text="Изменить теги", callback_data=cb_data)]
+    if lyrics_key:
+        row.append(InlineKeyboardButton(text="📝 Текст", callback_data=f"lyr:{lyrics_key}"))
+    return InlineKeyboardMarkup(inline_keyboard=[row])
 
 
 def get_back_keyboard() -> InlineKeyboardMarkup:

@@ -20,7 +20,8 @@ MAX_FILE_SIZE_BYTES = 50 * 1024 * 1024
 
 # Битрейт аудио по умолчанию (кбит/с)
 DEFAULT_AUDIO_BITRATE = os.getenv("AUDIO_BITRATE", "192")
-BOT_VERSION = "3.0.0"
+BOT_VERSION = "3.1.0"
+AUTO_ANNOUNCE_UPDATE = os.getenv("AUTO_ANNOUNCE_UPDATE", "1").strip().lower() not in ("0", "false", "no", "off")
 
 # Настройки прокси или зеркала Telegram Bot API (актуально при блокировках провайдером)
 PROXY = os.getenv("PROXY")
@@ -57,8 +58,22 @@ CUSTOM_API_SERVER = os.getenv("CUSTOM_API_SERVER")
 if CUSTOM_API_SERVER:
     CUSTOM_API_SERVER = CUSTOM_API_SERVER.rstrip("/")
 
-# ID администратора для просмотра статистики и управления
+# ID администратора для просмотра статистики, управления и авто-алертов
 ADMIN_ID = int(os.getenv("ADMIN_ID", "6874119454"))
+_raw_admin_ids = os.getenv("ADMIN_IDS", "").strip()
+ADMIN_IDS: list[int] = [ADMIN_ID]
+if _raw_admin_ids:
+    for _aid in _raw_admin_ids.split(","):
+        _aid = _aid.strip()
+        if _aid.lstrip("-").isdigit():
+            _parsed_aid = int(_aid)
+            if _parsed_aid not in ADMIN_IDS:
+                ADMIN_IDS.append(_parsed_aid)
+
+# Настройки авто-алертов и пакетной загрузки (Render Free)
+ALERT_FAILURE_THRESHOLD = max(1, int(os.getenv("ALERT_FAILURE_THRESHOLD", "3")))
+ALERT_COOLDOWN_SECONDS = max(60, int(os.getenv("ALERT_COOLDOWN_SECONDS", "1800")))
+MAX_BATCH_TRACKS = max(1, int(os.getenv("MAX_BATCH_TRACKS", "30")))
 _raw_storage = os.getenv("STORAGE_CHANNEL_ID", "").strip().strip("'\"")
 if _raw_storage:
     try:

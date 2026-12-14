@@ -209,6 +209,25 @@ def init_db():
             )
         """)
 
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS user_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                file_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                artist TEXT NOT NULL,
+                duration INTEGER DEFAULT 0,
+                created_at TIMESTAMP NOT NULL
+            )
+        """)
+
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS app_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            )
+        """)
+
         # Создаем индексы для ускорения
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_users_chat_id ON users(chat_id)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_users_first_seen ON users(first_seen DESC)")
@@ -216,6 +235,7 @@ def init_db():
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_users_downloads ON users(downloads_count DESC, tags_edited_count DESC)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_tracks_file_id ON tracks_cache(file_id)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_inline_cand_created ON inline_candidates(created_at)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_user_history_user_created ON user_history(user_id, created_at DESC)")
         # Очистка устаревших inline-кандидатов (> 24 ч) для контроля размера SQLite
         try:
             cutoff = datetime.datetime.now() - datetime.timedelta(hours=24)
@@ -841,3 +861,174 @@ async def get_inline_candidate_async(cand_id: str) -> Optional[Dict[str, Any]]:
     if cached:
         return cached
     return await asyncio.to_thread(get_inline_candidate, cand_id)
+
+
+# ============================================================================
+# ЛИЧНАЯ ИСТОРИЯ ПОЛЬЗОВАТЕЛЯ (/history, максимум 20 записей на пользователя)
+# ============================================================================
+
+USER_HISTORY_MAX_ITEMS = 20
+
+
+def save_user_history(
+    user_id: int,
+    file_id: str,
+    title: str,
+    artist: str,
+    duration: int = 0,
+) -> None:
+    """Сохраняет трек в личную историю пользователя и обрезает историю до последних 20 записей."""
+    if not user_id or not file_id:
+        return
+    now = datetime.datetime.now()
+    try:
+        with get_db_connection() as conn:
+            cursor = conn.cursor()
+            # Удаляем предыдущий дубликат того же file_id у этого пользователя, чтобы поднять трек наверх
+            cursor.execute(
+                "DELETE FROM user_history WHERE user_id = ? AND file_id = ?",
+                (user_id, file_id),
+            )
+            cursor.execute(
+                """
+                INSERT INTO user_history (user_id, file_id, title, artist, duration, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (user_id, file_id, title or "Unknown Track", artist or "Unknown Artist", int(duration or 0), now),
+            )
+            cursor.execute(
+                """
+                DELETE FROM user_history
+                WHERE user_id = ?
+                  AND id NOT IN (
+                      SELECT id FROM user_history
+                      WHERE user_id = ?
+                      ORDER BY created_at DESC, id DESC
+                      LIMIT ?
+                  )
+                """,
+                (user_id, user_id, USER_HISTORY_MAX_ITEMS),
+            )
+            conn.commit()
+    except Exception as e:
+        logger.warning("Ошибка сохранения user_history для %s: %s", user_id, e)
+
+
+async def save_user_history_async(
+    user_id: int,
+    file_id: str,
+    title: str,
+    artist: str,
+    duration: int = 0,
+) -> None:
+    """Асинхронное сохранение записи в личную историю пользователя."""
+    await asyncio.to_thread(save_user_history, user_id, file_id, title, artist, duration)
+
+
+def get_user_history(user_id: int, limit: int = 10) -> List[Dict[str, Any]]:
+    """Возвращает последние limit треков пользователя (от новых к старым)."""
+    if not user_id:
+        return []
+    try:
+        with get_db_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                SELECT id, user_id, file_id, title, artist, duration, created_at
+                FROM user_history
+                WHERE user_id = ?
+                ORDER BY created_at DESC, id DESC
+                LIMIT ?
+                """,
+                (user_id, limit),
+            )
+            return [dict(r) for r in cursor.fetchall()]
+    except Exception as e:
+        logger.warning("Ошибка чтения user_history для %s: %s", user_id, e)
+        return []
+
+
+async def get_user_history_async(user_id: int, limit: int = 10) -> List[Dict[str, Any]]:
+    """Асинхронное чтение личной истории пользователя."""
+    return await asyncio.to_thread(get_user_history, user_id, limit)
+
+
+def get_user_history_item(history_id: int, user_id: int) -> Optional[Dict[str, Any]]:
+    """Возвращает конкретную запись истории пользователя по id."""
+    try:
+        with get_db_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                SELECT id, user_id, file_id, title, artist, duration, created_at
+                FROM user_history
+                WHERE id = ? AND user_id = ?
+                """,
+                (history_id, user_id),
+            )
+            row = cursor.fetchone()
+            return dict(row) if row else None
+    except Exception as e:
+        logger.warning("Ошибка чтения записи user_history #%s: %s", history_id, e)
+        return None
+
+
+async def get_user_history_item_async(history_id: int, user_id: int) -> Optional[Dict[str, Any]]:
+    """Асинхронное получение одной записи истории."""
+    return await asyncio.to_thread(get_user_history_item, history_id, user_id)
+
+
+def delete_user_history_by_file_id(file_id: str) -> int:
+    """Удаляет устаревшие записи истории с протухшим file_id."""
+    try:
+        with get_db_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("DELETE FROM user_history WHERE file_id = ?", (file_id,))
+            count = cursor.rowcount
+            conn.commit()
+            return count
+    except Exception:
+        return 0
+
+
+async def delete_user_history_by_file_id_async(file_id: str) -> int:
+    return await asyncio.to_thread(delete_user_history_by_file_id, file_id)
+
+
+# ============================================================================
+# СЛУЖЕБНЫЕ МЕТАДАННЫЕ ПРИЛОЖЕНИЯ (app_meta: last_announced_version и др.)
+# ============================================================================
+
+def get_app_meta(key: str) -> Optional[str]:
+    """Читает строковое значение из таблицы app_meta."""
+    try:
+        with get_db_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT value FROM app_meta WHERE key = ?", (key,))
+            row = cursor.fetchone()
+            return str(row[0]) if row else None
+    except Exception as e:
+        logger.debug("Ошибка чтения app_meta[%s]: %s", key, e)
+        return None
+
+
+async def get_app_meta_async(key: str) -> Optional[str]:
+    return await asyncio.to_thread(get_app_meta, key)
+
+
+def set_app_meta(key: str, value: str) -> None:
+    """Сохраняет строковое значение в таблицу app_meta."""
+    try:
+        with get_db_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "INSERT OR REPLACE INTO app_meta (key, value) VALUES (?, ?)",
+                (key, str(value)),
+            )
+            conn.commit()
+    except Exception as e:
+        logger.warning("Ошибка записи app_meta[%s]: %s", key, e)
+
+
+async def set_app_meta_async(key: str, value: str) -> None:
+    await asyncio.to_thread(set_app_meta, key, value)

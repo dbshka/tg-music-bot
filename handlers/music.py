@@ -24,7 +24,7 @@ from aiogram.types import (
 from aiogram.utils.chat_action import ChatActionSender
 from aiogram.exceptions import TelegramAPIError, TelegramRetryAfter
 
-from config import MAX_FILE_SIZE_BYTES
+from config import DEFAULT_AUDIO_BITRATE, MAX_FILE_SIZE_BYTES
 from services.extractor import (
     find_first_url,
     resolve_track_url,
@@ -50,7 +50,18 @@ from services.database import (
     normalize_cache_key,
     save_cached_track_async,
     save_cached_tracks_batch_async,
-    invalidate_cached_file_id_async
+    invalidate_cached_file_id_async,
+    save_user_history_async,
+)
+from services.lyrics import register_lyrics_target
+from services.scheduler import FAILURE_ALERT_TRACKER, SINGLE_FLIGHT
+from services.tracklist import (
+    TRACKLIST_SESSIONS,
+    detect_collection_url,
+    extract_collection,
+    is_probable_artist_query,
+    render_tracklist_page,
+    search_artist_tracks,
 )
 from services.identity import (
     extract_modifiers,
@@ -64,6 +75,7 @@ from services.persistent_cache import (
     save_persistent_track_async,
     invalidate_persistent_track_async,
     check_metadata_match,
+    sync_persistent_user_async,
 )
 from handlers.inline import is_unusable_file_id_error, is_valid_telegram_file_id
 from handlers.tag_editor import get_audio_edit_keyboard
@@ -115,6 +127,7 @@ async def cmd_start(message: Message, state: FSMContext):
     username = message.from_user.username if message.from_user else None
     full_name = message.from_user.full_name if message.from_user else None
     await register_user_async(user_id=user_id, chat_id=chat_id, username=username, full_name=full_name)
+    _track_bg_task(sync_persistent_user_async(user_id=user_id, chat_id=chat_id))
     start_text = (
         "Поиск и загрузка музыки в MP3.\n\n"
         "Отправьте ссылку на трек или напишите:\n"
@@ -318,6 +331,29 @@ async def handle_music_request(message: Message, state: FSMContext):
     # 1. Ссылка (Spotify, Apple Music, YouTube, SoundCloud и др.) + модификаторы
     clean_url, url_mods, _ = parse_url_and_modifiers(user_text)
     if clean_url:
+        # 1a. Альбом или плейлист -> единый движок пагинации 1-10, 11-20...
+        if detect_collection_url(clean_url):
+            status_msg = await message.reply("Загружаю список треков...")
+            try:
+                kind, coll_title, tracks = await extract_collection(clean_url)
+                owner_id = message.from_user.id if message.from_user else message.chat.id
+                sess = TRACKLIST_SESSIONS.create(
+                    owner_user_id=owner_id,
+                    title=coll_title,
+                    kind=kind,
+                    raw_query=clean_url,
+                    tracks=tracks,
+                )
+                text, kb = render_tracklist_page(sess, page=0)
+                await status_msg.edit_text(text, parse_mode="HTML", reply_markup=kb)
+            except Exception as coll_err:
+                logger.info("Collection extraction failed for %s: %s", clean_url, coll_err)
+                await status_msg.edit_text(
+                    f"Не удалось открыть альбом или плейлист: {html.escape(str(coll_err))}",
+                    parse_mode="HTML",
+                )
+            return
+
         variant = ", ".join(url_mods) if url_mods else "original"
         await _execute_download_and_send(message=message, raw_query=user_text, url=clean_url, variant=variant)
         return
@@ -336,6 +372,25 @@ async def handle_music_request(message: Message, state: FSMContext):
             variant=variant
         )
         return
+
+    # 2a. Короткий запрос без разделителей и модификаторов: проверяем точное совпадение по имени исполнителя
+    if is_probable_artist_query(user_text):
+        try:
+            artist_name, artist_tracks = await search_artist_tracks(user_text)
+            if artist_name and artist_tracks:
+                owner_id = message.from_user.id if message.from_user else message.chat.id
+                sess = TRACKLIST_SESSIONS.create(
+                    owner_user_id=owner_id,
+                    title=artist_name,
+                    kind="artist",
+                    raw_query=user_text,
+                    tracks=artist_tracks,
+                )
+                text, kb = render_tracklist_page(sess, page=0)
+                await message.reply(text, parse_mode="HTML", reply_markup=kb)
+                return
+        except Exception as art_err:
+            logger.debug("Artist lookup skipped for '%s': %s", user_text, art_err)
 
     # 2b. Текст без дефиса: проверяем модификаторы
     clean_text, text_mods = extract_track_modifiers(user_text)
@@ -527,18 +582,21 @@ async def _execute_download_and_send(
     custom_artist: Optional[str] = None,
     custom_title: Optional[str] = None,
     variant: str = "original",
+    requester_user_id: Optional[int] = None,
 ):
     req_id = uuid.uuid4().hex[:6]
     t_req_start = time.perf_counter()
-    user_id = message.from_user.id if message.from_user else "unknown"
+    effective_user_id = requester_user_id if requester_user_id is not None else (message.from_user.id if message.from_user else None)
+    user_id = effective_user_id if effective_user_id is not None else "unknown"
     print(
         f"[MUSIC][request_id={req_id}] handler START user={user_id} raw_query='{raw_query[:80]}' is_url={bool(url)} "
         f"artist='{custom_artist}' title='{custom_title}' variant='{variant}'",
         flush=True
     )
 
-    if message.from_user:
+    if message.from_user and requester_user_id is None:
         await log_user_activity_async(message.from_user.id, message.from_user.username, message.from_user.full_name)
+        _track_bg_task(sync_persistent_user_async(user_id=message.from_user.id, chat_id=message.chat.id))
 
     if url:
         cache_key = url
@@ -553,6 +611,8 @@ async def _execute_download_and_send(
     t_cleanup = 0.0
     status_msg = None
     progress_updater = None
+    sf_key = None
+    sf_is_leader = False
     try:
         t_m0 = time.perf_counter()
         if url:
@@ -691,14 +751,17 @@ async def _execute_download_and_send(
             print(f"[MUSIC][request_id={req_id}] cache lookup HIT in {t_cache*1000:.2f}ms (duration={cached_dur}s)", flush=True)
             stage = "telegram_upload"
             t_u0 = time.perf_counter()
-            owner_id = message.from_user.id if message.from_user else None
+            owner_id = effective_user_id
+            c_title = cached.get("title") or (track_info.title or custom_title or "Unknown Track")
+            c_artist = cached.get("artist") or (track_info.artist or custom_artist or "Unknown Artist")
+            lyr_key = register_lyrics_target(c_artist, c_title, cached_dur)
             try:
                 await message.answer_audio(
                     audio=cached["file_id"],
-                    title=cached.get("title") or (track_info.title or custom_title or "Unknown Track"),
-                    performer=cached.get("artist") or (track_info.artist or custom_artist or "Unknown Artist"),
+                    title=c_title,
+                    performer=c_artist,
                     duration=cached_dur,
-                    reply_markup=get_audio_edit_keyboard(owner_id)
+                    reply_markup=get_audio_edit_keyboard(owner_id, lyrics_key=lyr_key)
                 )
             except TelegramAPIError as cache_err:
                 if not is_unusable_file_id_error(cache_err):
@@ -714,14 +777,48 @@ async def _execute_download_and_send(
                         await status_msg.delete()
                     except TelegramAPIError:
                         pass
-                if message.from_user:
-                    await increment_user_download_async(message.from_user.id)
+                if effective_user_id:
+                    await save_user_history_async(effective_user_id, cached["file_id"], c_title, c_artist, cached_dur)
+                    await increment_user_download_async(effective_user_id)
                 t_total_cache = time.perf_counter() - t_req_start
                 print(
                     f"[PERF][request_id={req_id}] cache_lookup={t_cache:.3f}s telegram_upload={t_telegram:.3f}s TOTAL={t_total_cache:.3f}s (CACHE_HIT)",
                     flush=True
                 )
                 return
+
+        # Single-Flight дедупликация: если идентичный трек уже скачивается, ждём его file_id
+        sf_key = (normalize_cache_key(cache_key), variant, "m4a", DEFAULT_AUDIO_BITRATE)
+        sf_is_leader, sf_fut = await SINGLE_FLIGHT.acquire(sf_key)
+        if not sf_is_leader:
+            try:
+                shared_res = await sf_fut
+            except Exception:
+                shared_res = None
+            if shared_res and shared_res.get("file_id"):
+                owner_id = effective_user_id
+                s_title = shared_res.get("title") or (track_info.title or "Unknown Track")
+                s_artist = shared_res.get("artist") or (track_info.artist or "Unknown Artist")
+                s_dur = int(shared_res.get("duration") or 0)
+                lyr_key = register_lyrics_target(s_artist, s_title, s_dur)
+                await message.answer_audio(
+                    audio=shared_res["file_id"],
+                    title=s_title,
+                    performer=s_artist,
+                    duration=s_dur,
+                    reply_markup=get_audio_edit_keyboard(owner_id, lyrics_key=lyr_key),
+                )
+                if status_msg:
+                    try:
+                        await status_msg.delete()
+                    except TelegramAPIError:
+                        pass
+                if effective_user_id:
+                    await save_user_history_async(effective_user_id, shared_res["file_id"], s_title, s_artist, s_dur)
+                    await increment_user_download_async(effective_user_id)
+                return
+            # Если лидер не смог отдать file_id, становимся лидером сами
+            sf_is_leader, sf_fut = await SINGLE_FLIGHT.acquire(sf_key)
 
         display_title = format_track_display(track_info.artist, track_info.title)
         platform_label = f"\nПлатформа: <b>{track_info.platform}</b>" if track_info.platform and "Search" not in track_info.platform else ""
@@ -846,7 +943,8 @@ async def _execute_download_and_send(
             else None
         )
 
-        owner_id = message.from_user.id if message.from_user else None
+        owner_id = effective_user_id
+        lyr_key = register_lyrics_target(downloaded_audio.artist, downloaded_audio.title, downloaded_audio.duration)
         stage = "telegram_upload"
         t_u0 = time.perf_counter()
         print(f"[MUSIC][request_id={req_id}] send_audio START", flush=True)
@@ -858,7 +956,7 @@ async def _execute_download_and_send(
                 performer=downloaded_audio.artist,
                 duration=downloaded_audio.duration,
                 thumbnail=thumb_file,
-                reply_markup=get_audio_edit_keyboard(owner_id)
+                reply_markup=get_audio_edit_keyboard(owner_id, lyrics_key=lyr_key)
             )
         except Exception as send_err:
             if thumb_file:
@@ -869,7 +967,7 @@ async def _execute_download_and_send(
                     performer=downloaded_audio.artist,
                     duration=downloaded_audio.duration,
                     thumbnail=None,
-                    reply_markup=get_audio_edit_keyboard(owner_id)
+                    reply_markup=get_audio_edit_keyboard(owner_id, lyrics_key=lyr_key)
                 )
             else:
                 raise
@@ -879,6 +977,14 @@ async def _execute_download_and_send(
 
         # Сохраняем в кэш одной транзакцией для мгновенной отдачи будущим запросам с учетом варианта
         if sent_msg.audio and sent_msg.audio.file_id:
+            if sf_is_leader and sf_key is not None:
+                SINGLE_FLIGHT.complete(sf_key, {
+                    "file_id": sent_msg.audio.file_id,
+                    "title": downloaded_audio.title,
+                    "artist": downloaded_audio.artist,
+                    "duration": downloaded_audio.duration,
+                })
+                sf_is_leader = False
             cache_entries = [
                 (
                     cache_key,
@@ -899,6 +1005,14 @@ async def _execute_download_and_send(
                     variant,
                 ))
             await save_cached_tracks_batch_async(cache_entries)
+            if effective_user_id:
+                await save_user_history_async(
+                    effective_user_id,
+                    sent_msg.audio.file_id,
+                    downloaded_audio.title,
+                    downloaded_audio.artist,
+                    downloaded_audio.duration,
+                )
             if source_type == "youtube" and variant == "original":
                 _track_bg_task(
                     save_persistent_track_async(
@@ -914,8 +1028,9 @@ async def _execute_download_and_send(
                 )
             print(f"[MUSIC][request_id={req_id}] cache save SUCCESS", flush=True)
 
-        if message.from_user:
-            await increment_user_download_async(message.from_user.id)
+        if effective_user_id:
+            await increment_user_download_async(effective_user_id)
+        await FAILURE_ALERT_TRACKER.record_success(message.bot)
 
         t_total = time.perf_counter() - t_req_start
         perf = downloaded_audio.perf_timings or {}
@@ -955,6 +1070,11 @@ async def _execute_download_and_send(
                 pass
 
     except Exception as e:
+        if sf_is_leader and sf_key is not None:
+            SINGLE_FLIGHT.fail(sf_key, e)
+            sf_is_leader = False
+        if stage in ("download", "telegram_upload"):
+            await FAILURE_ALERT_TRACKER.record_failure(message.bot, e, context=f"{stage}:{req_id}")
         logger.exception("[MUSIC][request_id=%s] Ошибка обработки stage=%s", req_id, stage)
         user_friendly = format_download_error(e, track_info)
         if user_friendly.startswith("Возникла ошибка 8."):
@@ -977,6 +1097,8 @@ async def _execute_download_and_send(
             except Exception:
                 pass
     finally:
+        if sf_is_leader and sf_key is not None:
+            SINGLE_FLIGHT.cancel(sf_key)
         if progress_updater:
             progress_updater.close()
         if downloaded_audio:
